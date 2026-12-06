@@ -3,6 +3,18 @@
 version = 4
 
 [[package]]
+name = "forma-cad"
+version = "0.1.0"
+dependencies = [
+ "forma-core",
+ "forma-lang",
+ "serde",
+ "serde_json",
+ "smallvec",
+ "thiserror",
+]
+
+[[package]]
 name = "forma-cli"
 version = "0.4.5"
 dependencies = [
