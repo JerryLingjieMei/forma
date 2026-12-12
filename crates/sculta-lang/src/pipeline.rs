@@ -629,6 +629,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "features" | "facts" => 1,
         "checkpoint" | "rollback" | "del" | "remove" | "units" | "unit" => 1,
         "undo" => 0,
+        "join" => 1,
         "box" => 3,
         "cyl" | "cylinder" | "prism" => 4,
         "cone" | "frustum" => 4,
@@ -799,6 +800,7 @@ const CALL_NAMES: &[&str] = &[
     "rand",
     "len",
     "sum",
+    "join",
 ];
 
 const PIPE_OP_NAMES: &[&str] = &[
@@ -950,6 +952,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         ],
         "units" | "unit" => &["name", "unit"],
         "undo" => &[],
+        "join" => &[],
         "box" => &["sx", "x", "w", "width", "sy", "y", "d", "depth", "sz", "z", "h", "height", "rot", "rotate", "at", "center", "z0"],
         "cyl" | "cylinder" | "prism" => &["r", "radius", "h", "height", "len", "length", "segs", "segments", "sides", "axis", "rot", "rotate", "at", "center", "z0"],
         "cone" | "frustum" => &["r0", "r_bot", "r_bottom", "r1", "r_top", "h", "height", "segs", "segments", "axis", "rot", "rotate", "at", "center", "z0"],
@@ -2714,6 +2717,17 @@ impl<'a> Parser<'a> {
                     .add_instances(inst_name, proto, transforms, grp)
                     .map_err(|e| self.map_scene_err(&ctx, e))?;
                 return Ok(Val::Num(added as f64));
+            }
+            // Disjoint join: the meshes side by side in one part, no boolean.
+            "join" => {
+                let [Val::List(meshes)] = pos.as_slice() else {
+                    return Err(format!("{ctx}: expected one list of meshes"));
+                };
+                let mut joined = PolyMesh::new();
+                for mesh in meshes {
+                    joined.append_mesh(&mesh.as_mesh(&ctx)?);
+                }
+                return Ok(Val::Mesh(Arc::new(joined)));
             }
             "between" => {
                 let a = kw

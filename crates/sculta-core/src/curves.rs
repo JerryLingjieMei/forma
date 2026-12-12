@@ -133,7 +133,7 @@ pub(crate) fn segs_properly_intersect(a: (f64, f64), b: (f64, f64), c: (f64, f64
         && ((d3 > 1e-11 && d4 < -1e-11) || (d3 < -1e-11 && d4 > 1e-11))
 }
 
-fn ear_clip_2d(poly: &[(f64, f64)], indices: &[usize]) -> Vec<[usize; 3]> {
+pub(crate) fn ear_clip_2d(poly: &[(f64, f64)], indices: &[usize]) -> Vec<[usize; 3]> {
     let mut rem: Vec<usize> = (0..poly.len()).collect();
     let mut tris = Vec::with_capacity(poly.len().saturating_sub(2));
     let mut guard = poly.len() * poly.len() + 16;
