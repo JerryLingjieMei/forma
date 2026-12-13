@@ -10,6 +10,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::ops::Range;
 
+pub mod bevel;
 pub mod bmesh;
 pub mod chain;
 pub mod components;
@@ -213,6 +214,14 @@ pub struct Sourced {
     /// chooses them; `apply` carries the input's selection through the rows of a domain left `None`.
     #[serde(skip)]
     pub select: [Option<Vec<bool>>; 3],
+    /// Boolean edge attributes (name, result edge) the operation forces to false where `apply` carries
+    /// them in.
+    #[serde(skip)]
+    pub cleared: Vec<(&'static str, usize)>,
+    /// Attributes (name, values over the result) the operation computes itself, replacing what
+    /// `apply` would carry in.
+    #[serde(skip)]
+    pub replaced: Vec<(String, Values)>,
 }
 
 impl Sourced {
@@ -235,7 +244,7 @@ impl Sourced {
                 attributes: Vec::new(),
             },
         );
-        Sourced { vertex, edge, face, corner, edge_ids, mesh: copy, select: Default::default() }
+        Sourced { vertex, edge, face, corner, edge_ids, mesh: copy, select: Default::default(), cleared: Vec::new(), replaced: Vec::new() }
     }
 
     /// This result of an operation on `inner.mesh`, its sources restated as `inner`'s sources.
@@ -305,6 +314,18 @@ impl Sourced {
                 other => Err(format!("attribute {} has domain {other}", a.name)),
             })
             .collect::<Result<_, _>>()?;
+        for (name, values) in std::mem::take(&mut self.replaced) {
+            if let Some(a) = self.mesh.attributes.iter_mut().find(|a| a.name == name) {
+                a.values = values;
+            }
+        }
+        for &(name, e) in &self.cleared {
+            if let Some(Attribute { values: Values::Bool(v), domain, .. }) = self.mesh.attributes.iter_mut().find(|a| a.name == name) {
+                if domain == "EDGE" {
+                    v[e] = false;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1069,6 +1090,7 @@ fn dispatch(op: &str, mesh: &IndexedMesh, args: Vec<Value>, input: &Unpacked) ->
         "extrude_shrink_fatten" => input.take(op, &Value::Array(args)).and_then(|p: (Vec<bool>, f64, bool)| offset::extrude_shrink_fatten(mesh, &p.0, p.1, p.2)),
         "extrude_edges" => input.take(op, &Value::Array(args)).and_then(|p: (Vec<bool>, [f64; 3])| offset::extrude_edges(mesh, &p.0, v3(p.1))),
         "spin_duplicate" => input.take(op, &Value::Array(args)).and_then(|p: (usize, f64, [f64; 3])| spin::spin_duplicate(mesh, p.0, p.1, p.2)),
+        "bevel_edges" => input.take(op, &Value::Array(args)).and_then(|p: (String, usize, f64)| bevel::bevel_edges(mesh, &p.0, p.1, p.2 as f32)),
         "decimate_collapse" => input.take(op, &Value::Array(args)).and_then(|p: (f64,)| decimate::decimate_collapse(mesh, p.0)),
         "tris_to_quads" => input.take(op, &Value::Array(args)).and_then(|p: (Vec<bool>, f64, f64)| quads::tris_convert_to_quads(mesh, &p.0, p.1, p.2)),
         "poke" => input.take(op, &Value::Array(args)).and_then(|p: (Vec<bool>, String)| poke::poke(mesh, &p.0, &p.1)),

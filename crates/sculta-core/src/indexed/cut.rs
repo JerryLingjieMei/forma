@@ -207,7 +207,7 @@ pub fn bisect(mesh: &IndexedMesh, faces: &[bool], everything: bool, point: Vec3,
             continue;
         }
         let ring = ring_with(mesh, range, &inner);
-        let sides: Vec<i32> = ring.iter().map(|&(v, _)| side(dist[v])).collect();
+        let sides: Vec<i32> = ring.iter().map(|&(v, _)| if v >= nv { 0 } else { side(dist[v]) }).collect();
         let mut pieces = vec![(0..ring.len()).collect::<Vec<usize>>()];
         if (faces[f] || everything) && sides.contains(&-1) && sides.contains(&1) {
             // Blender's `bm_face_bisect_verts`: the on-plane corners sorted across the face, each pair
@@ -283,6 +283,8 @@ pub fn bisect(mesh: &IndexedMesh, faces: &[bool], everything: bool, point: Vec3,
                 if pb - pa == 1 || pb - pa + 1 == pieces[i].len() {
                     continue;
                 }
+                // `BM_face_split(l_a, l_b)` makes the cut edge from the lower corner to the higher one, and a later cut interpolates along that direction.
+                out.edge(ring[a].0, ring[b].0, &[]);
                 let piece = pieces.swap_remove(i);
                 pieces.push(piece[pa..=pb].to_vec());
                 pieces.push(piece[pb..].iter().chain(&piece[..=pa]).copied().collect());
@@ -475,7 +477,7 @@ pub fn bisect(mesh: &IndexedMesh, faces: &[bool], everything: bool, point: Vec3,
     }
     let nf = out.mesh.face_sizes.len();
     let cut: Vec<bool> = (0..out.mesh.positions.len())
-        .map(|v| (Vec3::from_array(out.mesh.positions[v]) - point).dot(normal).abs() < threshold && out.vertex.entries(v).all(|(s, _)| sel_vert[s]))
+        .map(|v| ((Vec3::from_array(out.mesh.positions[v]) - point).dot(normal).abs() < threshold || out.vertex.entries(v).nth(1).is_some()) && out.vertex.entries(v).all(|(s, _)| sel_vert[s]))
         .collect();
     let along = out.mesh.edges.iter().map(|&[a, b]| cut[a] && cut[b]).collect();
     let filled = (0..nf).map(|f| f >= unfilled).collect();
