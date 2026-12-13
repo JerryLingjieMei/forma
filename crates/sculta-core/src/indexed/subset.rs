@@ -130,28 +130,6 @@ pub fn duplicate(mesh: &IndexedMesh, domain: &str, mask: &[bool]) -> Result<Sour
     Ok(unselected(Sourced::identity(mesh).retain(&verts, &edges, &faces)))
 }
 
-/// `mesh.separate(type="LOOSE")`: one mesh per edge-connected part, ordered by lowest vertex.
-pub fn separate_loose(mesh: &IndexedMesh) -> Result<Vec<Sourced>, String> {
-    mesh.validate()?;
-    let mut root: Vec<usize> = (0..mesh.positions.len()).collect();    for &[a, b] in &mesh.edges {
-        super::components::union(&mut root, a, b);
-    }
-    let part: Vec<usize> = (0..root.len()).map(|v| super::components::find(&mut root, v)).collect();
-    let all = Sourced::identity(mesh);
-    let ranges = mesh.faces();
-    let parts = (0..part.len()).filter(|&v| part[v] == v);
-    Ok(parts
-        .map(|p| {
-            let verts: Vec<bool> = part.iter().map(|&q| q == p).collect();
-            let edges: Vec<bool> = mesh.edges.iter().map(|e| verts[e[0]]).collect();
-            let faces: Vec<bool> = ranges.iter().map(|r| verts[mesh.corner_verts[r.start]]).collect();
-            let mut piece = all.retain(&verts, &edges, &faces);
-            piece.settle_select(mesh);
-            piece
-        })
-        .collect())
-}
-
 /// Procfunc's edit-mode entry (`edit_selection`): each table is its mask, or every element when
 /// no mask is given and none otherwise; a given mask's domain becomes the select mode, flushed
 /// down (edges select their vertices, faces their vertices and edges) and then up

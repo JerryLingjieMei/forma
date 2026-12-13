@@ -356,7 +356,7 @@ fn unit32(a: F3) -> F3 {
 }
 
 /// A face's BMesh normal (`BM_face_calc_normal`) from its ring in float32.
-fn face_normal32(ring: &[F3]) -> F3 {
+pub(super) fn face_normal32(ring: &[F3]) -> F3 {
     match ring[..] {
         [a, b, c] => unit32(cross(sub(a, b), sub(b, c))),
         [a, b, c, d] => unit32(cross(sub(a, c), sub(b, d))),
@@ -374,7 +374,7 @@ fn safe_acos_approx(x: f32) -> f32 {
 
 /// `Mesh::vert_normals` in float32: each face's Newell normal weighted by its corner angle, summed in
 /// face order and normalized by division; a loose vertex's is its normalized position.
-fn mesh_vertex_normals32(mesh: &IndexedMesh) -> Vec<F3> {
+pub(super) fn mesh_vertex_normals32(mesh: &IndexedMesh) -> Vec<F3> {
     let at = |v: usize| mesh.positions[v].map(|x| x as f32);
     let unit_div = |a: F3| {
         let d = dot(a, a);

@@ -105,7 +105,7 @@ fn assert_valid(out: &sculta_core::indexed::Sourced, closed: bool) {
 
 #[test]
 fn native_mesh_ops_keep_bounds_and_topology() {
-    use sculta_core::indexed::{cut, hull, merge, offset, subset, transform};
+    use sculta_core::indexed::{bmesh, cut, hull, merge, offset, subset, transform};
     use sculta_core::math::Vec3;
     let cube = unit_cube();
     let near = |out: &sculta_core::indexed::Sourced, lo: [f64; 3], hi: [f64; 3]| {
@@ -124,6 +124,10 @@ fn native_mesh_ops_keep_bounds_and_topology() {
     let tris = cut::triangulate(&cube, "BEAUTY", true, 4, None).unwrap();
     assert_valid(&tris, true);
     assert_eq!(tris.mesh.face_sizes, vec![3; 12]);
+    let quads = sculta_core::indexed::quads::tris_convert_to_quads(&tris.mesh, &[true; 12], 4.0, 4.0).unwrap();
+    assert_valid(&quads, true);
+    assert_eq!(quads.mesh.face_sizes, vec![4; 6]);
+    near(&quads, [0.0; 3], [1.0, 1.0, 1.0]);
     let halves = cut::bisect(&cube, &[true, true, true, true, true, true], true, Vec3::new(0.0, 0.0, 0.5), Vec3::Z, false, false, true, 1e-4).unwrap();
     assert_valid(&halves, false);
     near(&halves, [0.0; 3], [1.0, 1.0, 0.5]);
@@ -155,7 +159,7 @@ fn native_mesh_ops_keep_bounds_and_topology() {
     near(&row, [0.0; 3], [3.0, 1.0, 1.0]);
     let welded = merge::weld(&row.mesh, 1e-6, None, true).unwrap();
     assert_eq!((welded.mesh.positions.len(), welded.mesh.face_sizes.len()), (16, 18));
-    assert_eq!(subset::separate_loose(&row.mesh).unwrap().len(), 3);
+    assert_eq!(bmesh::separate_loose(&row.mesh).unwrap().len(), 3);
     let flipped = transform::flip_faces(&cube, &[true, true, true, true, true, true]).unwrap();
     assert_valid(&flipped, true);
     let mut rim = vec![false; 8];

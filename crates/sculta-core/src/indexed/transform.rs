@@ -206,6 +206,41 @@ pub fn affine(mesh: &IndexedMesh, affine: [[f64; 4]; 3]) -> Result<Sourced, Stri
     Ok(flipped.over(&moved))
 }
 
+/// `transform.rotate` of the `selected` vertices about the global `axis` (0, 1, 2) through the centre of
+/// their bounding box: Blender's float32 `axis_angle_normalized_to_mat3` (`sinf`, `cosf`) applied
+/// as `ElementRotation_ex` does, `p + ((M (p - c) + c) - p)`, term for term.
+pub fn rotate(mesh: &IndexedMesh, selected: &[bool], axis: usize, angle: f64) -> Result<Sourced, String> {
+    mesh.validate()?;
+    check(selected, mesh.positions.len(), "rotate")?;
+    if axis > 2 {
+        return Err(format!("forma rotate: axis {axis}"));
+    }
+    let mut out = Sourced::identity(mesh);
+    let chosen: Vec<[f32; 3]> = mesh.positions.iter().zip(selected).filter(|(_, &on)| on).map(|(p, _)| p.map(|x| x as f32)).collect();
+    if chosen.is_empty() {
+        return Ok(out);
+    }
+    let low: [f32; 3] = std::array::from_fn(|k| chosen.iter().fold(f32::MAX, |m, p| m.min(p[k])));
+    let high: [f32; 3] = std::array::from_fn(|k| chosen.iter().fold(f32::MIN, |m, p| m.max(p[k])));
+    let centre: [f32; 3] = std::array::from_fn(|k| 0.5 * (low[k] + high[k]));
+    let (si, co) = ((angle as f32).sin(), (angle as f32).cos());
+    let ico = 1.0 - co;
+    let unit: [f32; 3] = std::array::from_fn(|k| if k == axis { 1.0 } else { 0.0 });
+    let nsi = unit.map(|u| u * si);
+    let n = |i: usize, j: usize| unit[i] * unit[j] * ico;
+    let m: B3 = [
+        [n(0, 0) + co, n(0, 1) + nsi[2], n(0, 2) - nsi[1]],
+        [n(0, 1) - nsi[2], n(1, 1) + co, n(1, 2) + nsi[0]],
+        [n(0, 2) + nsi[1], n(1, 2) - nsi[0], n(2, 2) + co],
+    ];
+    for (p, _) in out.mesh.positions.iter_mut().zip(selected).filter(|(_, &on)| on) {
+        let at = p.map(|x| x as f32);
+        let moved = apply(&m, std::array::from_fn(|k| at[k] - centre[k]));
+        *p = std::array::from_fn(|k| (at[k] + ((moved[k] + centre[k]) - at[k])) as f64);
+    }
+    Ok(out)
+}
+
 /// `transform.translate` over the `selected` vertices: each takes `offset` added in float32.
 pub fn translate(mesh: &IndexedMesh, selected: &[bool], offset: [f64; 3]) -> Result<Sourced, String> {
     mesh.validate()?;

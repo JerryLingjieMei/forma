@@ -35,7 +35,7 @@ pub fn nearest_surface(positions: &[[f64; 3]], face_sizes: &[usize], corner_vert
         return Err("unsupported: nearest surface of a mesh without faces".into());
     }
     let tree = Kdop::build(&tris);
-    let answer = |chunk: &[[f64; 3]]| -> Vec<(usize, F3)> { chunk.iter().map(|q| tree.nearest(&tris, q.map(|x| x as f32))).collect() };
+    let answer = |chunk: &[[f64; 3]]| -> Vec<(usize, F3)> { chunk.iter().map(|q| tree.nearest(&tris, q.map(|x| x as f32), None)).collect() };
     let threads = if queries.len() < PARALLEL_QUERIES { 1 } else { super::threads() };
     let answers: Vec<(usize, F3)> = if threads == 1 {
         answer(queries)
@@ -82,13 +82,13 @@ struct Node {
 
 /// `BLI_bvhtree_new(n, 0, 2, 6)` over triangles inserted in order and balanced: leaves first, then
 /// the implicit binary branches, the root at `n`.
-struct Kdop {
+pub(super) struct Kdop {
     nodes: Vec<Node>,
     root: usize,
 }
 
 impl Kdop {
-    fn build(tris: &[[F3; 3]]) -> Self {
+    pub(super) fn build(tris: &[[F3; 3]]) -> Self {
         let n = tris.len();
         let mut nodes: Vec<Node> = tris
             .iter()
@@ -192,14 +192,21 @@ impl Kdop {
     }
 
     /// `BLI_bvhtree_find_nearest` with the corner-triangle callback: the triangle nearest `co` and
-    /// its closest point.
-    fn nearest(&self, tris: &[[F3; 3]], co: F3) -> (usize, F3) {
+    /// its closest point; with a `previous` hit (Shrinkwrap's search heuristic) only a triangle strictly
+    /// nearer than that point is taken, else the previous hit is returned.
+    pub(super) fn nearest(&self, tris: &[[F3; 3]], co: F3, previous: Option<(usize, F3)>) -> (usize, F3) {
         let box_dist = |node: &Node| {
             let near = [0, 1, 2].map(|a| co[a].max(node.bv[2 * a]).min(node.bv[2 * a + 1]));
             let d = sub(near, co);
             dot(d, d)
         };
-        let mut best = (usize::MAX, f32::MAX, [0.0; 3]);
+        let mut best = match previous {
+            Some((index, point)) => {
+                let d = sub(co, point);
+                (index, dot(d, d), point)
+            }
+            None => (usize::MAX, f32::MAX, [0.0; 3]),
+        };
         fn visit(tree: &Kdop, tris: &[[F3; 3]], co: F3, node: usize, best: &mut (usize, f32, F3), box_dist: &dyn Fn(&Node) -> f32) {
             let n = &tree.nodes[node];
             if n.count == 0 {
@@ -347,7 +354,7 @@ pub(super) fn newell(ring: &[F3]) -> F3 {
 /// (`mesh_calc_tessellation_for_face`), in its float32: a quad splits 0-2 unless that diagonal
 /// folds it (`is_quad_flip_v3_first_third_fast`), an n-gon is ear clipped by `BLI_polyfill_calc`
 /// in the plane of its Newell normal.
-fn corner_triangles(ring: &[F3]) -> Vec<[usize; 3]> {
+pub(super) fn corner_triangles(ring: &[F3]) -> Vec<[usize; 3]> {
     match ring.len() {
         0..=2 => Vec::new(),
         3 => vec![[0, 1, 2]],

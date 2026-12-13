@@ -10,16 +10,21 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::ops::Range;
 
+pub mod bmesh;
 pub mod chain;
 pub mod components;
 pub mod cube_uv;
 pub mod cut;
+pub mod decimate;
+pub mod heap;
 pub mod hull;
 pub mod merge;
 pub mod normals;
 pub mod offset;
 pub mod poke;
+pub mod quads;
 pub mod sample;
+pub mod smooth;
 pub mod spin;
 pub mod subset;
 pub mod transform;
@@ -614,10 +619,11 @@ impl IndexedMesh {
         Ok(&mut self.attributes[at])
     }
 
-    /// BMesh's write-back after an edit-mode operator: an optional layer no element needs is
-    /// dropped, and a mesh with a UV map gets the UV selection layers (zeros when they were absent).
+    /// BMesh's write-back after an edit-mode operator: an optional layer no element needs, and a
+    /// selection table with nothing selected, is dropped, and a mesh with a UV map gets the UV selection layers (zeros when they were absent).
     pub fn edit_mode_written(&mut self) -> Result<(), String> {
         self.attributes.retain(|a| !EDIT_MODE_OPTIONAL.contains(&a.name.as_str()) || a.values.any_set());
+        self.select.iter_mut().filter(|table| !table.contains(&true)).for_each(Vec::clear);
         if self.attributes.iter().any(|a| a.data_type == "FLOAT2" && a.domain == "CORNER" && !a.name.starts_with('.')) {
             for (name, domain) in [(".uv_select_vert", "CORNER"), (".uv_select_edge", "CORNER"), (".uv_select_face", "FACE")] {
                 self.attribute(name.into(), domain.into(), "BOOLEAN".into(), 1)?;
@@ -1063,9 +1069,22 @@ fn dispatch(op: &str, mesh: &IndexedMesh, args: Vec<Value>, input: &Unpacked) ->
         "extrude_shrink_fatten" => input.take(op, &Value::Array(args)).and_then(|p: (Vec<bool>, f64, bool)| offset::extrude_shrink_fatten(mesh, &p.0, p.1, p.2)),
         "extrude_edges" => input.take(op, &Value::Array(args)).and_then(|p: (Vec<bool>, [f64; 3])| offset::extrude_edges(mesh, &p.0, v3(p.1))),
         "spin_duplicate" => input.take(op, &Value::Array(args)).and_then(|p: (usize, f64, [f64; 3])| spin::spin_duplicate(mesh, p.0, p.1, p.2)),
+        "decimate_collapse" => input.take(op, &Value::Array(args)).and_then(|p: (f64,)| decimate::decimate_collapse(mesh, p.0)),
+        "tris_to_quads" => input.take(op, &Value::Array(args)).and_then(|p: (Vec<bool>, f64, f64)| quads::tris_convert_to_quads(mesh, &p.0, p.1, p.2)),
         "poke" => input.take(op, &Value::Array(args)).and_then(|p: (Vec<bool>, String)| poke::poke(mesh, &p.0, &p.1)),
+        "edge_split" => input.take(op, &Value::Array(args)).and_then(|p: (bool, f64, bool)| bmesh::edge_split(mesh, p.0, p.1, p.2)),
+        "select_nth" => input.take(op, &Value::Array(args)).and_then(|p: (i64, i64, i64, i64)| bmesh::select_nth_faces(mesh, p.0, p.1, p.2, p.3)),
+        "rotate" => input.take(op, &Value::Array(args)).and_then(|p: (Vec<bool>, usize, f64)| transform::rotate(mesh, &p.0, p.1, p.2)),
         "translate" => input.take(op, &Value::Array(args)).and_then(|p: (Vec<bool>, [f64; 3])| transform::translate(mesh, &p.0, p.1)),
         "recalc_normals" => input.take(op, &Value::Array(args)).and_then(|p: (Vec<bool>, bool)| normals::recalc_normals(mesh, &p.0, p.1)),
+        "vertices_smooth" => input.take(op, &Value::Array(args)).and_then(|p: (Vec<bool>, f64, usize, [bool; 3])| smooth::vertices_smooth(mesh, &p.0, p.1, p.2, p.3)),
+        "smooth_modifier" => input.take(op, &Value::Array(args)).and_then(|p: (usize, f64)| smooth::smooth_modifier(mesh, p.0, p.1)),
+        "displace" => input.take(op, &Value::Array(args)).and_then(|p: (usize, f64, f64)| smooth::displace(mesh, p.0, p.1, p.2)),
+        "shrinkwrap" => {
+            let [target, weights]: [Value; 2] = args.try_into().map_err(|_| "shrinkwrap takes a target mesh and weights".to_string())?;
+            let weights: Option<Vec<f32>> = input.take(op, &weights)?;
+            smooth::shrinkwrap(mesh, &mesh_arg(target, input)?, weights)
+        }
         "flip_faces" => input.take(op, &Value::Array(args)).and_then(|p: (Vec<bool>,)| transform::flip_faces(mesh, &p.0)),
         "affine" => input.take(op, &Value::Array(args)).and_then(|p: ([[f64; 4]; 3],)| transform::affine(mesh, p.0)),
         "select" => input.take(op, &Value::Array(args)).and_then(|p: (Option<Vec<bool>>, Option<Vec<bool>>, Option<Vec<bool>>)| subset::select(mesh, p.0, p.1, p.2)),
@@ -1112,7 +1131,17 @@ pub fn run(op: &str, input: &[u8]) -> Result<Vec<u8>, String> {
             out.indices("labels".into(), 1, components::component_labels(&p.0, p.1)?.into_iter());
             Ok(out.finish(serde_json::Map::new()))
         }
-        "separate_loose" => call(op, packed, |p: (Value,)| subset::separate_loose(&mesh_arg(p.0, packed)?)),
+        "separate_loose" => {
+            let p: (Value,) = packed.take(op, args)?;
+            let mut out = Packed::default();
+            let mut parts = Vec::new();
+            for (k, part) in bmesh::separate_loose(&mesh_arg(p.0, packed)?)?.into_iter().enumerate() {
+                let mut mesh = part.mesh;
+                mesh.edit_mode_written()?;
+                parts.push(serde_json::json!({"attributes": out.mesh(&format!("parts/{k}/"), &mesh)}));
+            }
+            Ok(out.finish(serde_json::Map::from_iter([("parts".to_owned(), Value::from(parts))])))
+        }
         "chain" => {
             let (mesh, steps): (Value, Vec<chain::Step>) = serde_json::from_value(args.clone()).map_err(|e| format!("invalid chain: {e}"))?;
             let mut out = Packed::default();
