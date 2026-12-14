@@ -302,6 +302,7 @@ pub fn bisect(mesh: &IndexedMesh, faces: &[bool], everything: bool, point: Vec3,
         out = out.retain(&verts, &vec![true; out.mesh.edges.len()], &vec![true; out.mesh.face_sizes.len()]);
     }
     let unfilled = out.mesh.face_sizes.len();
+    let mut returned: Vec<usize> = Vec::new();
     if fill {
         let on = |v: usize| (Vec3::from_array(out.mesh.positions[v]) - point).dot(normal).abs() < threshold;
         let users = out.mesh.edge_corners();
@@ -321,16 +322,28 @@ pub fn bisect(mesh: &IndexedMesh, faces: &[bool], everything: bool, point: Vec3,
             }
             cut.push((e, a, b));
         }
+        // The scan fill drops dangling edges (a vertex with one cut edge) again and again, so only
+        // closed loops fill and an open chain leaves the mesh as it is. A cut with a vertex of three
+        // edges goes to `scanfill` itself (`fill_network`); simple loops walk here.
         let mut around: HashMap<usize, Vec<usize>> = HashMap::new();
         for &(e, a, b) in &cut {
             around.entry(a).or_default().push(e);
             around.entry(b).or_default().push(e);
         }
-        if around.values().any(|edges| edges.len() > 2) {
-            return Err("unsupported: bisect fill over a branching cut".into());
-        }
-        if around.values().any(|edges| edges.len() < 2) {
-            return Err("unsupported: bisect fill over an open cut".into());
+        let branching = around.values().any(|edges| edges.len() > 2);
+        let fills: Vec<Vec<usize>> = if branching {
+            let fill_normal = if clear_outer && !clear_inner { -normal } else { normal };
+            let (rings, matched) = fill_network(&out, &cut, fill_normal);
+            returned = matched;
+            rings
+        } else {
+        while let Some(v) = around.iter().find_map(|(&v, edges)| (edges.len() < 2).then_some(v)) {
+            for e in around.remove(&v).unwrap() {
+                let [a, b] = out.mesh.edges[e];
+                if let Some(edges) = around.get_mut(&(if a == v { b } else { a })) {
+                    edges.retain(|&k| k != e);
+                }
+            }
         }
         // Each loop walks against the winding of the first face on its lowest edge (the one face a
         // cut edge has when a side is cleared), from its lowest vertex.
@@ -446,6 +459,8 @@ pub fn bisect(mesh: &IndexedMesh, faces: &[bool], everything: bool, point: Vec3,
             };
             fills.extend(polygons);
         }
+        fills
+        };
         // `face_attribute_fill` copies a fill's corners in the winding triangle fill gave it (along
         // `normal`), then flips the face to its neighbours' winding: in that copy winding a corner
         // takes the corner at its vertex of the first face on the cut edge arriving at it
@@ -480,9 +495,119 @@ pub fn bisect(mesh: &IndexedMesh, faces: &[bool], everything: bool, point: Vec3,
         .map(|v| ((Vec3::from_array(out.mesh.positions[v]) - point).dot(normal).abs() < threshold || out.vertex.entries(v).nth(1).is_some()) && out.vertex.entries(v).all(|(s, _)| sel_vert[s]))
         .collect();
     let along = out.mesh.edges.iter().map(|&[a, b]| cut[a] && cut[b]).collect();
-    let filled = (0..nf).map(|f| f >= unfilled).collect();
+    let filled = (0..nf).map(|f| f >= unfilled || returned.contains(&f)).collect();
     out.select = [Some(cut), Some(along), Some(filled)];
     Ok(out)
+}
+
+/// The faces `bmo_triangle_fill_exec` makes over the cut network `cut` (`(edge, a, b)`): the scan fill's
+/// triangles, those equal to an existing face dropped (`BM_CREATE_NO_DOUBLE` returns that face), the
+/// rest dissolved across their new edges, in the order the triangles made them, wherever the joined
+/// ring repeats no vertex, and a joined ring equal to an existing face dropped too (the dissolve kills
+/// the duplicate).
+fn fill_network(out: &Sourced, cut: &[(usize, usize, usize)], normal: Vec3) -> (Vec<Vec<usize>>, Vec<usize>) {
+    let positions: Vec<[f32; 3]> = out.mesh.positions.iter().map(|p| p.map(|x| x as f32)).collect();
+    let edges: Vec<[usize; 2]> = cut.iter().map(|&(_, a, b)| [a, b]).collect();
+    let key = |a: usize, b: usize| (a.min(b), a.max(b));
+    let marked: std::collections::HashSet<(usize, usize)> = edges.iter().map(|&[a, b]| key(a, b)).collect();
+    let sorted = |ring: &[usize]| {
+        let mut s = ring.to_vec();
+        s.sort_unstable();
+        s
+    };
+    let existing: HashMap<Vec<usize>, usize> = out.mesh.faces().into_iter().enumerate().map(|(f, r)| (sorted(&out.mesh.corner_verts[r]), f)).collect();
+    let mut matched: Vec<usize> = Vec::new();
+    let triangles: Vec<[usize; 3]> = super::scanfill::triangles(&positions, &edges, normal.to_array().map(|x| x as f32))
+        .into_iter()
+        .filter(|t| match existing.get(&sorted(&t[..])) {
+            Some(&f) => {
+                matched.push(f);
+                false
+            }
+            None => true,
+        })
+        .collect();
+    let mut rings: Vec<Option<Vec<usize>>> = triangles.iter().map(|t| Some(t.to_vec())).collect();
+    let mut diagonals: Vec<(usize, usize)> = Vec::new();
+    for t in &triangles {
+        for k in 0..3 {
+            let d = key(t[k], t[(k + 1) % 3]);
+            if !marked.contains(&d) && !diagonals.contains(&d) {
+                diagonals.push(d);
+            }
+        }
+    }
+    // A piece of triangles whose outer boundary is one simple ring dissolves whole, whatever the order.
+    let mut piece: Vec<usize> = (0..triangles.len()).collect();
+    fn root(piece: &mut [usize], mut k: usize) -> usize {
+        while piece[k] != k {
+            piece[k] = piece[piece[k]];
+            k = piece[k];
+        }
+        k
+    }
+    let mut by_diagonal: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+    for (t, tri) in triangles.iter().enumerate() {
+        for k in 0..3 {
+            let d = key(tri[k], tri[(k + 1) % 3]);
+            if !marked.contains(&d) {
+                by_diagonal.entry(d).or_default().push(t);
+            }
+        }
+    }
+    for pair in by_diagonal.values().filter(|p| p.len() == 2) {
+        let (a, b) = (root(&mut piece, pair[0]), root(&mut piece, pair[1]));
+        piece[a.max(b)] = a.min(b);
+    }
+    for head in 0..triangles.len() {
+        let members: Vec<usize> = (0..triangles.len()).filter(|&t| root(&mut piece, t) == head).collect();
+        if members.len() < 2 {
+            continue;
+        }
+        let next: HashMap<usize, Vec<usize>> = members.iter().flat_map(|&t| (0..3).map(move |k| (t, k))).filter(|&(t, k)| marked.contains(&key(triangles[t][k], triangles[t][(k + 1) % 3])) || by_diagonal[&key(triangles[t][k], triangles[t][(k + 1) % 3])].len() != 2).fold(HashMap::new(), |mut m, (t, k)| {
+            m.entry(triangles[t][k]).or_default().push(triangles[t][(k + 1) % 3]);
+            m
+        });
+        let total: usize = next.values().map(Vec::len).sum();
+        if next.values().any(|to| to.len() != 1) {
+            continue;
+        }
+        let start = *next.keys().min().unwrap();
+        let mut ring = vec![start];
+        while let Some(&v) = next.get(ring.last().unwrap()).map(|to| &to[0]) {
+            if v == start || ring.len() > total {
+                break;
+            }
+            ring.push(v);
+        }
+        if ring.len() == total && sorted(&ring).windows(2).all(|w| w[0] != w[1]) {
+            for &t in &members {
+                rings[t] = None;
+            }
+            rings[head] = Some(ring);
+        }
+    }
+    for (a, b) in diagonals.into_iter().rev() {
+        let holding = |rings: &[Option<Vec<usize>>], from: usize, to: usize| rings.iter().position(|r| r.as_ref().is_some_and(|r| (0..r.len()).any(|k| r[k] == from && r[(k + 1) % r.len()] == to)));
+        let (Some(i), Some(j)) = (holding(&rings, a, b), holding(&rings, b, a)) else { continue };
+        if i == j {
+            continue;
+        }
+        let (first, second) = (rings[i].clone().unwrap(), rings[j].clone().unwrap());
+        let (ka, kb) = (first.iter().position(|&v| v == a).unwrap(), second.iter().position(|&v| v == b).unwrap());
+        let mut joined: Vec<usize> = (1..=first.len()).map(|k| first[(ka + k) % first.len()]).collect();
+        joined.extend((2..second.len()).map(|k| second[(kb + k) % second.len()]));
+        if sorted(&joined).windows(2).all(|w| w[0] != w[1]) {
+            rings[i] = Some(joined);
+            rings[j] = None;
+        }
+    }
+    let rings = rings
+        .into_iter()
+        .flatten()
+        .filter(|ring| !existing.contains_key(&sorted(ring)))
+        .collect();
+    (rings, matched)
 }
 
 /// The point mixing the corners of face `range` by `weights`, with its vertex and corner sources.
@@ -503,14 +628,45 @@ fn blend(out: &mut Sourced, mesh: &IndexedMesh, range: &Range<usize>, weights: &
 pub fn subdivide(mesh: &IndexedMesh, selected: &[bool], cuts: usize) -> Result<Sourced, String> {
     mesh.validate()?;
     check(selected, mesh.face_sizes.len(), "subdivide")?;
-    let (ne, m) = (mesh.edges.len(), cuts + 1);
-    let ranges = mesh.faces();
-    let mut cut_edge = vec![false; ne];
-    for range in ranges.iter().enumerate().filter(|&(f, _)| selected[f]).map(|(_, r)| r) {
+    let mut cut_edge = vec![false; mesh.edges.len()];
+    for range in mesh.faces().iter().enumerate().filter(|&(f, _)| selected[f]).map(|(_, r)| r) {
         for c in range.clone() {
             cut_edge[mesh.corner_edges[c]] = cuts > 0;
         }
     }
+    let mut out = subdivide_flagged(mesh, &cut_edge, cuts)?;
+    // `SUBDIV_SELECT_ORIG`: the input's vertices stay selected and every new vertex is too, then
+    // edges and faces select from their vertices (`BM_mesh_select_flush_from_verts`).
+    let (selected_verts, _) = super::subset::flushed_down(mesh);
+    let verts: Vec<bool> = (0..out.mesh.positions.len()).map(|v| v >= mesh.positions.len() || selected_verts[v]).collect();
+    let (verts, edges, faces) = super::subset::selection(&out.mesh, "VERT", &verts)?;
+    out.select = [Some(verts), Some(edges), Some(faces)];
+    Ok(out)
+}
+
+/// `bmesh.ops.subdivide_edges(edges=..., cuts=cuts, use_grid_fill=True)`: the `edges` split into
+/// `cuts + 1` equal parts and every face takes the pattern of its cut edges, as [`subdivide`] (which
+/// selects the edges of the faces it cuts) does; the selection carries over from the sources.
+pub fn subdivide_edges(mesh: &IndexedMesh, edges: &[bool], cuts: usize) -> Result<Sourced, String> {
+    mesh.validate()?;
+    check(edges, mesh.edges.len(), "subdivide_edges")?;
+    let cut_edge: Vec<bool> = edges.iter().map(|&e| e && cuts > 0).collect();
+    let mut out = subdivide_flagged(mesh, &cut_edge, cuts)?;
+    // Only the elements no cut touches keep their selection: the new vertices, the pieces of split edges and
+    // the rebuilt faces come out unselected, the way BMesh leaves them.
+    let was = |domain: usize, i: usize| mesh.select[domain].get(i).copied().unwrap_or(false);
+    let verts: Vec<bool> = (0..out.mesh.positions.len()).map(|v| v < mesh.positions.len() && was(0, v)).collect();
+    let mut edge_select: Vec<bool> = (0..mesh.edges.len()).filter(|&e| !cut_edge[e]).map(|e| was(1, e)).collect();
+    edge_select.resize(out.mesh.edges.len(), false);
+    let touched: Vec<bool> = mesh.faces().iter().map(|r| r.clone().any(|c| cut_edge[mesh.corner_edges[c]])).collect();
+    let face_select: Vec<bool> = (0..out.mesh.face_sizes.len()).map(|i| out.face.entries(i).next().is_some_and(|(f, _)| !touched[f] && was(2, f))).collect();
+    out.select = [Some(verts), Some(edge_select), Some(face_select)];
+    Ok(out)
+}
+
+fn subdivide_flagged(mesh: &IndexedMesh, cut_edge: &[bool], cuts: usize) -> Result<Sourced, String> {
+    let (ne, m) = (mesh.edges.len(), cuts + 1);
+    let ranges = mesh.faces();
     let mut out = Sourced::default();
     for v in 0..mesh.positions.len() {
         out.vertex(mesh.p(v), &[(v, 1.0)]);
@@ -640,11 +796,5 @@ pub fn subdivide(mesh: &IndexedMesh, selected: &[bool], cuts: usize) -> Result<S
             out.face(&[(f, 1.0)], &corners);
         }
     }
-    // `SUBDIV_SELECT_ORIG`: the input's vertices stay selected and every new vertex is too, then
-    // edges and faces select from their vertices (`BM_mesh_select_flush_from_verts`).
-    let (selected_verts, _) = super::subset::flushed_down(mesh);
-    let verts: Vec<bool> = (0..out.mesh.positions.len()).map(|v| v >= mesh.positions.len() || selected_verts[v]).collect();
-    let (verts, edges, faces) = super::subset::selection(&out.mesh, "VERT", &verts)?;
-    out.select = [Some(verts), Some(edges), Some(faces)];
     Ok(out)
 }

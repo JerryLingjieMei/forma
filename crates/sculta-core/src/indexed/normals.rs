@@ -18,7 +18,7 @@ fn normalize(a: F3) -> (F3, f32) {
 /// The outermost loop of a group of faces: Blender's `recalc_face_normals_find_index`. `faces` are the
 /// group's faces in its walk order; returns the index in it of the face that holds the loop and whether
 /// that face points toward the group's area weighted center.
-fn find_start(mesh: &IndexedMesh, faces: &[usize], ranges: &[std::ops::Range<usize>]) -> (usize, bool) {
+pub(super) fn find_start(mesh: &IndexedMesh, faces: &[usize], ranges: &[std::ops::Range<usize>]) -> (usize, bool) {
     let eps = f32::EPSILON;
     let p = |c: usize| mesh.positions[mesh.corner_verts[c]].map(|x| x as f32);
     let length = |a: F3, b: F3| {

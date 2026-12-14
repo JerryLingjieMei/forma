@@ -715,6 +715,112 @@ pub(super) fn cube_corner(sp: &Spacing, r: f32, nseg: usize) -> VMesh {
     vm1
 }
 
+type P4 = [f32; 4];
+
+fn lanes(a: P4, b: P4, f: impl Fn(f32, f32) -> f32) -> P4 {
+    [f(a[0], b[0]), f(a[1], b[1]), f(a[2], b[2]), f(a[3], b[3])]
+}
+
+fn mul(a: P4, b: P4) -> P4 {
+    lanes(a, b, |x, y| x * y)
+}
+
+fn minus(a: P4, b: P4) -> P4 {
+    lanes(a, b, |x, y| x - y)
+}
+
+fn plus(a: P4, b: P4) -> P4 {
+    lanes(a, b, |x, y| x + y)
+}
+
+/// `vec4f_swizzle2(a, b, p, q, r, s)`: `a[p], a[q], b[r], b[s]`.
+fn swizzle(a: P4, b: P4, p: usize, q: usize, r: usize, s: usize) -> P4 {
+    [a[p], a[q], b[r], b[s]]
+}
+
+fn move_lh(a: P4, b: P4) -> P4 {
+    [a[0], a[1], b[0], b[1]]
+}
+
+fn move_hl(a: P4, b: P4) -> P4 {
+    [b[2], b[3], a[2], a[3]]
+}
+
+/// Eigen's float 4x4 inverse as `computeInverseWithCheck` runs it (`InverseSize4.h`, 2x2 blocks A, B, C, D of the matrix
+/// and their adjugates), in the same float32 operation order: the inverse of the matrix of columns `m`, `None` for a zero
+/// determinant.
+fn invert(m: &M4) -> Option<M4> {
+    let (a, b) = (move_lh(m[0], m[1]), move_hl(m[1], m[0]));
+    let (c, d) = (move_lh(m[2], m[3]), move_hl(m[3], m[2]));
+    let adjugate_product = |x: P4, y: P4| minus(mul(swizzle(x, x, 3, 3, 0, 0), y), mul(swizzle(x, x, 1, 1, 2, 2), swizzle(y, y, 2, 3, 0, 1)));
+    let (ab, dc) = (adjugate_product(a, b), adjugate_product(d, c));
+    let det2 = |x: P4| {
+        let p = mul(swizzle(x, x, 3, 3, 1, 1), x);
+        minus(p, move_hl(p, p))
+    };
+    let (da, db, dc_, dd) = (det2(a), det2(b), det2(c), det2(d));
+    let mut trace = mul(swizzle(dc, dc, 0, 2, 1, 3), ab);
+    trace = plus(trace, move_hl(trace, trace));
+    trace = plus(trace, swizzle(trace, trace, 1, 0, 0, 0));
+    let det = minus(plus(mul(da, dd), mul(db, dc_)), trace)[0];
+    if det == 0.0 {
+        return None;
+    }
+    let rd = 1.0 / det;
+    let dup = |x: P4| [x[0]; 4];
+    let mut i_d = mul(swizzle(c, c, 0, 0, 2, 2), move_lh(ab, ab));
+    i_d = plus(i_d, mul(swizzle(c, c, 1, 1, 3, 3), move_hl(ab, ab)));
+    i_d = minus(mul(d, dup(da)), i_d);
+    let mut i_a = mul(swizzle(b, b, 0, 0, 2, 2), move_lh(dc, dc));
+    i_a = plus(i_a, mul(swizzle(b, b, 1, 1, 3, 3), move_hl(dc, dc)));
+    i_a = minus(mul(a, dup(dd)), i_a);
+    let mut i_b = mul(d, swizzle(ab, ab, 3, 0, 3, 0));
+    i_b = minus(i_b, mul(swizzle(d, d, 1, 0, 3, 2), swizzle(ab, ab, 2, 1, 2, 1)));
+    i_b = minus(mul(c, dup(db)), i_b);
+    let mut i_c = mul(a, swizzle(dc, dc, 3, 0, 3, 0));
+    i_c = minus(i_c, mul(swizzle(a, a, 1, 0, 3, 2), swizzle(dc, dc, 2, 1, 2, 1)));
+    i_c = minus(mul(b, dup(dc_)), i_c);
+    let signed = [rd, -rd, -rd, rd];
+    let [i_a, i_b, i_c, i_d] = [i_a, i_b, i_c, i_d].map(|x| mul(x, signed));
+    Some([swizzle(i_a, i_b, 3, 1, 3, 1), swizzle(i_a, i_b, 2, 0, 2, 0), swizzle(i_c, i_d, 3, 1, 3, 1), swizzle(i_c, i_d, 2, 0, 2, 0)])
+}
+
+/// `snap_to_pipe_profile` of a non-square profile: `co` moved to the closest point of the profile `pipe` projected onto the
+/// plane through `co` perpendicular to the pipe edge `edir`.
+fn snap_to_pipe_profile(pipe: &Profile, edir: F3, co: F3) -> F3 {
+    if (0..3).all(|i| (pipe.start[i] - pipe.end[i]).abs() < EPSILON_D) {
+        return pipe.start;
+    }
+    let (len_sq, offset) = (dot(edir, edir), -dot(edir, co));
+    let onto_plane = |p: F3| {
+        let fac = (dot(edir, p) + offset) / len_sq;
+        add(p, scale(edir, -fac))
+    };
+    let (start, middle, end) = (onto_plane(pipe.start), onto_plane(pipe.middle), onto_plane(pipe.end));
+    if let Some((m, minv)) = unit_square_map(start, middle, end).and_then(|m| Some((m, invert(&m)?))) {
+        let p = snap_to_superellipsoid(transform_point(&minv, co), pipe.super_r);
+        return transform_point(&m, p);
+    }
+    super::closest_to_segment(co, start, end)
+}
+
+/// `pipe_adj_vmesh` of a non-custom profile: the `adj_vmesh` with every inner vertex snapped to the pipe profile `pipe` in
+/// the plane perpendicular to the pipe edge `edir`.
+pub(super) fn pipe_adj_vmesh(ring: &Ring, v_co: F3, nseg: usize, pipe: &Profile, edir: F3) -> VMesh {
+    let mut vm = adj_vmesh(ring, v_co, nseg);
+    for i in 0..vm.n {
+        for j in 1..=nseg / 2 {
+            for k in 0..=nseg / 2 {
+                if vm.is_canon(i, j, k) {
+                    let at = vm.at(i, j, k);
+                    vm.co[at] = snap_to_pipe_profile(pipe, edir, vm.co[at]);
+                }
+            }
+        }
+    }
+    vm
+}
+
 /// `adj_vmesh`'s general case: a seed mesh of two segments, subdivided and resampled to `nseg`.
 pub(super) fn adj_vmesh(ring: &Ring, v_co: F3, nseg: usize) -> VMesh {
     let n = ring.profiles.len();

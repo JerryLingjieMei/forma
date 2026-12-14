@@ -1,5 +1,7 @@
-fn unit_quad() -> sculta_core::indexed::IndexedMesh {
-    sculta_core::indexed::IndexedMesh {
+use sculta_core::indexed::IndexedMesh;
+
+fn unit_quad() -> IndexedMesh {
+    IndexedMesh {
         positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]],
         edges: vec![[0, 1], [1, 2], [2, 3], [3, 0]],
         face_sizes: vec![4],
@@ -9,7 +11,7 @@ fn unit_quad() -> sculta_core::indexed::IndexedMesh {
     }
 }
 
-fn bounds(mesh: &sculta_core::indexed::IndexedMesh) -> ([f64; 3], [f64; 3]) {
+fn bounds(mesh: &IndexedMesh) -> ([f64; 3], [f64; 3]) {
     mesh.positions.iter().fold(([f64::MAX; 3], [f64::MIN; 3]), |(lo, hi), p| {
         (std::array::from_fn(|i| lo[i].min(p[i])), std::array::from_fn(|i| hi[i].max(p[i])))
     })
@@ -30,10 +32,37 @@ fn solidify_extrude_keeps_bounds_and_sources() {
     let wired = sculta_core::indexed::offset::solidify(&wired, 0.25, -1.0, true, true, 0.0, false, None).unwrap();
     assert_eq!(wired.mesh.face_sizes.len(), 5);
     assert!(sculta_core::indexed::offset::solidify(&quad, 0.0, -1.0, true, false, 0.0, false, None).is_err());
-    let fixed = sculta_core::indexed::offset::solidify(&unit_cube(), 0.2, 0.0, true, false, 1.0, true, Some(1e-4)).unwrap();
+    let fixed = sculta_core::indexed::offset::solidify(&unit_cube(), 0.2, 0.0, true, false, 1.0, true, Some((1e-4, false))).unwrap();
     let (lo, hi) = bounds(&fixed.mesh);
     assert!(lo[0] < 0.0 && hi[0] > 1.0 && hi[0] - lo[0] - 1.0 < 0.2 + 1e-6);
     assert_eq!((fixed.mesh.positions.len(), fixed.mesh.face_sizes.len()), (16, 12));
+}
+
+#[test]
+fn solidify_constraints_splits_pinches_and_welds_short_edges() {
+    use sculta_core::indexed::{offset::solidify, IndexedMesh};
+    let solid = |mesh: &IndexedMesh| solidify(mesh, 0.2, -1.0, true, false, 0.0, false, Some((1e-4, true))).unwrap();
+    let bowtie = IndexedMesh {
+        positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]],
+        edges: vec![[0, 1], [1, 2], [2, 0], [0, 3], [3, 4], [4, 0]],
+        face_sizes: vec![3, 3],
+        corner_verts: vec![0, 1, 2, 0, 3, 4],
+        corner_edges: vec![0, 1, 2, 3, 4, 5],
+        ..Default::default()
+    };
+    let shell = solid(&bowtie);
+    assert_eq!((shell.mesh.positions.len(), shell.mesh.face_sizes.len()), (12, 10));
+    let (lo, hi) = bounds(&shell.mesh);
+    assert!((lo[2] + 0.2).abs() < 1e-6 && hi[2] < 1e-4);
+    let mut pentagon = unit_quad();
+    pentagon.positions.push([1.00005, 0.0, 0.0]);
+    pentagon.edges = vec![[0, 1], [1, 4], [4, 2], [2, 3], [3, 0]];
+    pentagon.face_sizes = vec![5];
+    pentagon.corner_verts = vec![0, 1, 4, 2, 3];
+    pentagon.corner_edges = vec![0, 1, 2, 3, 4];
+    let shell = solid(&pentagon);
+    assert_eq!((shell.mesh.positions.len(), shell.mesh.face_sizes.len()), (8, 6));
+    assert!((bounds(&shell.mesh).1[0] - 1.000025).abs() < 1e-6, "the welded corner sits between the two");
 }
 
 #[test]
@@ -59,7 +88,7 @@ fn inset_keeps_bounds_and_face_index() {
     assert_eq!(all.mesh.face_sizes.len(), 6);
 }
 
-fn unit_cube() -> sculta_core::indexed::IndexedMesh {
+fn unit_cube() -> IndexedMesh {
     let positions: Vec<[f64; 3]> = (0..8).map(|i| [(i & 1) as f64, (i >> 1 & 1) as f64, (i >> 2) as f64]).collect();
     let faces = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
     let mut edges: Vec<[usize; 2]> = Vec::new();
@@ -74,7 +103,7 @@ fn unit_cube() -> sculta_core::indexed::IndexedMesh {
             corner_edges.push(e);
         }
     }
-    sculta_core::indexed::IndexedMesh { positions, edges, face_sizes: vec![4; 6], corner_verts: faces.concat(), corner_edges, ..Default::default() }
+    IndexedMesh { positions, edges, face_sizes: vec![4; 6], corner_verts: faces.concat(), corner_edges, ..Default::default() }
 }
 
 /// Every corner edge joins its corner to the next one, each edge is unique, and a closed result
@@ -145,7 +174,7 @@ fn native_mesh_ops_keep_bounds_and_topology() {
     let coarse = merge::dissolve_verts(&fine.mesh, &corners).unwrap();
     assert_valid(&coarse, true);
     assert_eq!((coarse.mesh.positions.len(), coarse.mesh.face_sizes.clone()), (32, vec![12; 6]));
-    let tee = sculta_core::indexed::IndexedMesh {
+    let tee = IndexedMesh {
         positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
         edges: vec![[0, 1], [0, 2], [0, 3]],
         ..Default::default()
@@ -171,46 +200,65 @@ fn native_mesh_ops_keep_bounds_and_topology() {
     assert!(mirrored && moved.iter().all(|p| p[0] > -1e-6 && p[0] < 1.0 + 1e-6 && p[1] > -1e-6 && p[2] < 1e-6));
 }
 
-/// A `Packed` result's header and its arrays by path, every value as f64.
-fn unpacked(bytes: &[u8]) -> (serde_json::Value, std::collections::HashMap<String, Vec<f64>>) {
-    assert_eq!(&bytes[..4], b"FMB1");
-    let size = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
-    let header: serde_json::Value = serde_json::from_slice(&bytes[8..8 + size]).unwrap();
-    let base = (8 + size).next_multiple_of(8);
-    let arrays = header["arrays"].as_object().unwrap().iter().map(|(name, spec)| {
-        let (dtype, offset, len) = (spec[0].as_str().unwrap(), spec[1].as_u64().unwrap() as usize, spec[2].as_u64().unwrap() as usize);
-        let width: usize = dtype[2..].parse().unwrap();
-        let values = (0..len).map(|k| {
-            let at = &bytes[base + offset + k * width..base + offset + (k + 1) * width];
-            match dtype {
-                "<f8" => f64::from_le_bytes(at.try_into().unwrap()),
-                "<f4" => f32::from_le_bytes(at.try_into().unwrap()) as f64,
-                "<i8" => i64::from_le_bytes(at.try_into().unwrap()) as f64,
-                "|b1" => at[0] as f64,
-                _ => u32::from_le_bytes(at.try_into().unwrap()) as f64,
-            }
-        });
-        (name.clone(), values.collect())
-    });
-    (header.clone(), arrays.collect())
+/// `steps`, each an operator's path and its arguments by name, on an object at the identity.
+fn operated(mesh: IndexedMesh, steps: &[(&str, serde_json::Value)]) -> Result<IndexedMesh, String> {
+    use sculta_core::indexed::{ops, Unpacked};
+    let mut object = ops::Object::new(mesh);
+    for (path, arguments) in steps {
+        let operator = ops::find(ops::TABLE, path).ok_or_else(|| format!("no operator {path}"))?;
+        operator.run(&mut object, ops::Arguments::new(arguments.as_object().cloned().unwrap_or_default(), &Unpacked::default(), None))?;
+    }
+    Ok(object.mesh)
 }
 
 #[test]
-fn chain_runs_steps_in_order_on_the_selection_each_step_reads() {
-    use sculta_core::indexed::run;
+fn operators_run_in_order_and_refuse_what_they_do_not_have() {
     use serde_json::json;
-    // The top face is selected and subdivided; its pieces stay selected and are lifted.
-    let mut cube = unit_cube();
-    cube.select = [vec![false; 8], vec![false; 12], vec![false, true, false, false, false, false]];
-    let top = json!({"selection": "FACE"});
-    let steps = json!([
-        {"op": "subdivide", "args": [top, 1]},
-        {"op": "extrude_region", "args": [top, [0.0, 0.0, 0.5]]}
-    ]);
-    let (_, arrays) = unpacked(&run("chain", json!([cube, steps]).to_string().as_bytes()).unwrap());
-    let z = arrays["mesh/positions"].chunks(3).map(|p| p[2]).fold(f64::MIN, f64::max);
-    assert_eq!((arrays["mesh/face_sizes"].len(), z), (9 + 8, 1.5));
-    assert!(run("chain", json!([unit_cube(), [{"op": "lift"}]]).to_string().as_bytes()).is_err());
+    let top = [false, true, false, false, false, false];
+    let lifted = operated(unit_cube(), &[("mesh.subdivide", json!({"face_mask": top})), ("mesh.extrude_faces", json!({"face_mask": [true, true, true, true, false, false, false, false, false], "value": [0.0, 0.0, 0.5]}))]);
+    assert!(lifted.unwrap().face_sizes.len() > 9);
+    let refused = |path: &str, arguments: serde_json::Value| operated(unit_cube(), &[(path, arguments)]).unwrap_err();
+    assert_eq!(refused("mesh.inset", json!({"use_outset": true, "thickness": 0.1})), "unsupported: inset: use_outset");
+    assert_eq!(refused("mesh.inset", json!({"thicknes": 0.1})), "unsupported: inset: thicknes");
+    assert_eq!(refused("mesh.lift", json!({})), "no operator mesh.lift");
+    let before = unit_cube();
+    assert_eq!(operated(before.clone(), &[("mesh.inset", json!({"use_outset": false, "face_mask": [false, false, false, false, false, false]}))]).unwrap().face_sizes, before.face_sizes);
+}
+
+/// A vertex halfway along a bevelled edge has only the edge's two halves: each side of the cut runs
+/// in its own face, so the solid keeps its box (Blender's node takes one face for both sides).
+#[test]
+fn bevel_at_a_vertex_with_two_edges_stays_in_the_solid() {
+    use sculta_core::indexed::{Attribute, Values};
+    use serde_json::json;
+    let cube = unit_cube();
+    let split = cube.edges.iter().position(|&e| e == [4, 5]).unwrap();
+    let (mut mesh, middle, second) = (cube.clone(), cube.positions.len(), cube.edges.len());
+    mesh.positions.push([0.5, 0.0, 1.0]);
+    mesh.edges[split] = [4, middle];
+    mesh.edges.push([middle, 5]);
+    (mesh.face_sizes, mesh.corner_verts, mesh.corner_edges) = Default::default();
+    for (verts, edges) in cube.corner_verts.chunks(4).zip(cube.corner_edges.chunks(4)) {
+        let mut size = 4;
+        for (&v, &e) in verts.iter().zip(edges) {
+            mesh.corner_verts.push(v);
+            mesh.corner_edges.push(if e != split || v == 4 { e } else { second });
+            if e == split {
+                mesh.corner_verts.push(middle);
+                mesh.corner_edges.push(if v == 4 { second } else { split });
+                size = 5;
+            }
+        }
+        mesh.face_sizes.push(size);
+    }
+    let width = (0..mesh.edges.len()).map(|e| if e == split || e == second { 0.1 } else { 0.0 }).collect();
+    mesh.attributes.push(Attribute { name: "width".into(), domain: "EDGE".into(), data_type: "FLOAT".into(), width: 1, values: Values::Float(width) });
+    for segments in [1, 2, 3] {
+        let cut = operated(mesh.clone(), &[("modifier.mesh_bevel", json!({"width_attribute": "width", "segments": segments}))]).unwrap();
+        let (lo, hi) = bounds(&cut);
+        assert!((0..3).all(|i| lo[i].abs() < 1e-6 && (hi[i] - 1.0).abs() < 1e-6), "{segments} segments: {lo:?} {hi:?}");
+        assert!(cut.face_sizes.len() > 6);
+    }
 }
 
 #[test]
@@ -221,7 +269,7 @@ fn bisect_fill_caps_each_of_two_crossing_shells() {
     let shift = |p: &[f64; 3]| [p[0] + 0.5, p[1] - 0.5, p[2]];
     let offset = |i: &usize| i + 8;
     let edges = a.edges.len();
-    let both = sculta_core::indexed::IndexedMesh {
+    let both = IndexedMesh {
         positions: a.positions.iter().copied().chain(b.positions.iter().map(shift)).collect(),
         edges: a.edges.iter().copied().chain(b.edges.iter().map(|e| [e[0] + 8, e[1] + 8])).collect(),
         face_sizes: vec![4; 12],
@@ -241,7 +289,7 @@ fn bisect_fill_caps_each_of_two_crossing_shells() {
 
 #[test]
 fn attributes_follow_every_node_and_edit_mode_drops_unneeded_optional_layers() {
-    use sculta_core::indexed::{run, Attribute, Values};
+    use sculta_core::indexed::{Attribute, Values};
     use serde_json::json;
     let mut cube = unit_cube();
     let layer = |name: &str, domain: &str, data_type: &str, width: usize, values: Values| Attribute { name: name.into(), domain: domain.into(), data_type: data_type.into(), width, values };
@@ -251,26 +299,90 @@ fn attributes_follow_every_node_and_edit_mode_drops_unneeded_optional_layers() {
         layer("material_index", "FACE", "INT", 1, Values::Int(vec![2; 6])),
         layer("sharp_face", "FACE", "BOOLEAN", 1, Values::Bool(vec![false; 6])),
     ];
-    let all = json!([true, true, true, true, true, true]);
-    let steps = json!([{"op": "subdivide", "args": [all, 2], "edit": true}]);
-    let (header, arrays) = unpacked(&run("chain", json!([cube.clone(), steps]).to_string().as_bytes()).unwrap());
-    let more = json!([
-        {"op": "subdivide", "args": [all, 2], "edit": true},
-        {"op": "attribute_add", "args": ["sharp_face", "FACE", "BOOLEAN", 1]},
-        {"op": "attribute_add", "args": ["crease", "EDGE", "FLOAT", 1]},
-    ]);
-    let (header1, arrays1) = unpacked(&run("chain", json!([cube, more]).to_string().as_bytes()).unwrap());
-    let names = |h: &serde_json::Value| h["attributes"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    let cut = operated(cube.clone(), &[("mesh.subdivide", json!({"number_cuts": 2}))]).unwrap();
+    let more = [
+        ("mesh.subdivide", json!({"number_cuts": 2})),
+        ("attr.add", json!({"name": "sharp_face", "domain": "FACE", "data_type": "BOOLEAN"})),
+        ("attr.add", json!({"name": "crease", "domain": "EDGE", "data_type": "FLOAT"})),
+    ];
+    let added = operated(cube, &more).unwrap();
+    let names = |mesh: &IndexedMesh| mesh.attributes.iter().map(|a| a.name.clone()).collect::<Vec<_>>();
     let uv_select = [".uv_select_vert", ".uv_select_edge", ".uv_select_face"];
-    assert_eq!(names(&header), [&["height", "uv", "material_index"][..], &uv_select].concat());
-    assert_eq!(names(&header1), [&["height", "uv", "material_index"][..], &uv_select, &["sharp_face", "crease"]].concat());
-    let faces = arrays["mesh/face_sizes"].len();
-    let verts = arrays["mesh/positions"].len() / 3;
-    let corners = arrays["mesh/corner_verts"].len();
-    assert_eq!(arrays["attributes/0/values"].len(), verts);
-    assert_eq!(arrays["attributes/1/values"].len(), 2 * corners);
-    assert!(arrays["attributes/0/values"].iter().all(|&z| (-1e-6..=1.0 + 1e-6).contains(&z)));
-    assert!(arrays["attributes/1/values"].iter().all(|&u| (u - 0.5).abs() < 1e-6));
-    assert!(arrays["attributes/2/values"].len() == faces && arrays["attributes/2/values"].iter().all(|&m| m == 2.0));
-    assert_eq!(arrays1["attributes/7/values"].len(), arrays1["mesh/edges"].len() / 2);
+    assert_eq!(names(&cut), [&["height", "uv", "material_index"][..], &uv_select].concat());
+    assert_eq!(names(&added), [&["height", "uv", "material_index"][..], &uv_select, &["sharp_face", "crease"]].concat());
+    let [Values::Float(height), Values::Float(uv), Values::Int(material)] = [0, 1, 2].map(|k| &cut.attributes[k].values) else { panic!("the layers keep their types") };
+    assert_eq!((height.len(), uv.len(), material.len()), (cut.positions.len(), 2 * cut.corner_verts.len(), cut.face_sizes.len()));
+    assert!(height.iter().all(|z| (-1e-6..=1.0 + 1e-6).contains(z)) && uv.iter().all(|u| (u - 0.5).abs() < 1e-6) && material.iter().all(|&m| m == 2));
+    assert!(matches!(&added.attributes[7].values, Values::Float(crease) if crease.len() == added.edges.len()));
+}
+
+#[test]
+fn bridge_edge_loops_fills_between_rings_of_either_size() {
+    use sculta_core::indexed::{bridge::bridge_edge_loops, IndexedMesh};
+    let ring = |n: usize, z: f64, start: usize| -> (Vec<[f64; 3]>, Vec<[usize; 2]>) {
+        let points = (0..n).map(|k| [(k as f64 * std::f64::consts::TAU / n as f64).cos(), (k as f64 * std::f64::consts::TAU / n as f64).sin(), z]).collect();
+        (points, (0..n).map(|k| [start + k, start + (k + 1) % n]).collect())
+    };
+    for (n, faces) in [(4, 4), (6, 10)] {
+        let (mut positions, mut edges) = ring(4, 0.0, 0);
+        let (more, joined) = ring(n, 1.0, 4);
+        positions.extend(more);
+        edges.extend(joined);
+        let mesh = IndexedMesh { positions, edges: edges.clone(), ..Default::default() };
+        let out = bridge_edge_loops(&mesh, &vec![true; edges.len()]).unwrap();
+        assert_valid(&out, false);
+        assert_eq!((out.mesh.positions.len(), out.mesh.face_sizes.len()), (4 + n, faces));
+        let (lo, hi) = bounds(&out.mesh);
+        assert!((lo[2]).abs() < 1e-9 && (hi[2] - 1.0).abs() < 1e-9);
+        assert_eq!(out.select[2].as_ref().map(|s| s.iter().filter(|&&x| x).count()), Some(faces));
+    }
+    let (positions, edges) = ring(4, 0.0, 0);
+    let single = IndexedMesh { positions, edges: edges.clone(), ..Default::default() };
+    assert!(bridge_edge_loops(&single, &vec![true; edges.len()]).unwrap_err().starts_with("unsupported: "));
+}
+
+#[test]
+fn first_hits_and_wire_cages_and_edge_subdivision_keep_their_contracts() {
+    use sculta_core::indexed::{cut, merge, ray, wirefill};
+    let quad = unit_quad();
+    let hits = ray::first_hits(&quad.positions, &quad.face_sizes, &quad.corner_verts, &[[0.5, 0.5, 2.0], [3.0, 3.0, 2.0]], &[[0.0, 0.0, -3.0]; 2], &[1.0e30; 2]).unwrap();
+    let hit = hits[0].as_ref().unwrap();
+    assert!((hit.distance - 2.0).abs() < 1e-6 && hit.face == 0 && hit.normal[2].abs() > 0.99);
+    assert!(hits[1].is_none());
+    // Two rings of 24 points joined at every second point: four-sided and six-sided side faces and two caps.
+    let ring = |z: f64| (0..24).map(move |i| [(i as f64 * std::f64::consts::TAU / 24.0).cos(), (i as f64 * std::f64::consts::TAU / 24.0).sin(), z]);
+    let positions: Vec<[f64; 3]> = ring(0.0).chain(ring(1.0)).collect();
+    let mut wire: Vec<[usize; 2]> = (0..24).flat_map(|i| [[i, (i + 1) % 24], [24 + i, 24 + (i + 1) % 24]]).collect();
+    wire.extend((0..24).step_by(2).map(|i| [i, 24 + i]));
+    let faces = wirefill::wire_faces(&positions, &wire, &vec![true; wire.len()], &[]).unwrap();
+    assert_eq!(faces.len(), wire.len() - positions.len() + 2);
+    assert_eq!(faces.iter().filter(|f| f.len() == 24).count(), 2);
+    let mut cage = unit_quad();
+    cage.edges = wire.clone();
+    cage.positions = positions;
+    cage.face_sizes.clear();
+    cage.corner_verts.clear();
+    cage.corner_edges.clear();
+    assert_eq!(merge::holes_fill(&cage, None, 0).unwrap().mesh.face_sizes.len(), faces.len());
+    let cut = cut::subdivide_edges(&quad, &[true, false, true, false], 2).unwrap();
+    assert_eq!(cut.mesh.positions.len(), 8);
+}
+
+#[test]
+fn skin_makes_closed_tubes_and_branch_hulls_with_blenders_counts() {
+    use sculta_core::indexed::{skin, IndexedMesh};
+    let wire = |positions: Vec<[f64; 3]>, edges: Vec<[usize; 2]>| IndexedMesh { positions, edges, ..Default::default() };
+    let rod = skin::skin(&wire(vec![[0.0; 3], [0.0, 0.0, 0.5]], vec![[0, 1]]), &[[0.1, 0.1]; 2], &[true, false]).unwrap();
+    assert_valid(&rod, true);
+    let within = |out: &sculta_core::indexed::Sourced, lo: [f64; 3], hi: [f64; 3]| {
+        let (a, b) = bounds(&out.mesh);
+        assert!((0..3).all(|i| (a[i] - lo[i]).abs() < 1e-6 && (b[i] - hi[i]).abs() < 1e-6), "{a:?} {b:?}");
+    };
+    within(&rod, [-0.1, -0.1, 0.0], [0.1, 0.1, 0.5]);
+    assert_eq!((rod.mesh.positions.len(), rod.mesh.face_sizes.len()), (16, 14));
+    let tee = skin::skin(&wire(vec![[0.0; 3], [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], vec![[0, 1], [0, 2], [0, 3]]), &[[0.1, 0.1]; 4], &[true, false, false, false]).unwrap();
+    assert_valid(&tee, true);
+    within(&tee, [-1.0, -0.1, -0.1], [1.0, 1.0, 0.1]);
+    assert_eq!((tee.mesh.positions.len(), tee.mesh.face_sizes.len()), (68, 66));
+    assert!(skin::skin(&wire(vec![[0.0; 3], [1.0, 0.0, 0.0]], vec![[0, 1]]), &[[0.1, 0.1]; 2], &[false, false]).is_err());
 }

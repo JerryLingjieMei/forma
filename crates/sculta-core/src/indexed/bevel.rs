@@ -1,14 +1,14 @@
 //! The Mesh Bevel node of Blender 5.2 (`geometry::mesh_bevel`, `mesh_bevel.cc`) on edges with a width
 //! per edge: any segment count and superellipse profile, no miter, offset (not width) specification,
 //! replayed in float32 so every new vertex matches Blender's bits, and in its element order (surviving
-//! elements, then new ones in creation order). New elements take their attributes from the example
-//! element Blender names for them. What it cannot match it refuses: pipe vertices, a square profile
-//! with several segments, face corner attributes other than UV maps (and UV maps beyond five segments
-//! or with a seam under 1e-4), a vertex normal it would need, a bevelled vertex with a single edge.
+//! elements, then new ones in creation order), but for a vertex with two edges, which the node cuts
+//! out of the surface. New elements take their attributes from the example
+//! element Blender names for them. What it cannot match it refuses: a square profile
+//! with several segments, face corner attributes other than UV maps (and UV maps beyond five segments), a bevelled vertex with a single edge.
 
 mod grid;
 
-use super::{IndexedMesh, Sourced, Values};
+use super::{Attribute, IndexedMesh, Sourced, Values};
 use grid::{Profile, VMesh};
 use std::collections::HashMap;
 
@@ -395,10 +395,7 @@ struct Bevel<'a> {
     killed_verts: Vec<bool>,
     killed_edges: Vec<bool>,
     killed_faces: Vec<bool>,
-}
-
-fn vertex_normal_refusal() -> String {
-    "unsupported: bevel needs a vertex normal".to_owned()
+    vertex_normals: std::cell::OnceCell<Vec<F3>>,
 }
 
 impl<'a> Bevel<'a> {
@@ -448,6 +445,11 @@ impl<'a> Bevel<'a> {
         } else {
             n
         }
+    }
+
+    /// `v->no`: the input mesh's vertex normal (`Mesh::vert_normals`), what a vertex without a face to look along falls back on.
+    fn vertex_normal(&self, v: usize) -> F3 {
+        self.vertex_normals.get_or_init(|| super::offset::mesh_vertex_normals32(self.mesh))[v]
     }
 
     /// `bke::mesh::face_center_calc`.
@@ -545,10 +547,7 @@ impl<'a> Bevel<'a> {
                     }
                     e = (e + 1) % n;
                 }
-                if count == 0 {
-                    return Err(vertex_normal_refusal());
-                }
-                norm_v = divide(norm_v, count as f32);
+                norm_v = if count == 0 { self.vertex_normal(v) } else { divide(norm_v, count as f32) };
             }
             let norm_perp1 = normalize(cross(add(dir1, dir2), norm_v));
             let d = h1.offset_r.max(h2.offset_l);
@@ -565,7 +564,7 @@ impl<'a> Bevel<'a> {
             norm_v2 = norm_v1;
         } else if !edges_between {
             let mut n1 = normalize(cross(dir2, dir1));
-            let reference = if f != -1 { self.face_normal(f as usize) } else { return Err(vertex_normal_refusal()) };
+            let reference = if f != -1 { self.face_normal(f as usize) } else { self.vertex_normal(v) };
             if dot(n1, reference) < 0.0 {
                 n1 = neg(n1);
             }
@@ -573,12 +572,12 @@ impl<'a> Bevel<'a> {
             norm_v2 = n1;
         } else {
             let mut n1 = normalize(cross(dir1n, dir1));
-            let reference = if h1.fnext != -1 { self.face_normal(h1.fnext as usize) } else { return Err(vertex_normal_refusal()) };
+            let reference = if h1.fnext != -1 { self.face_normal(h1.fnext as usize) } else { self.vertex_normal(v) };
             if dot(n1, reference) < 0.0 {
                 n1 = neg(n1);
             }
             let mut n2 = normalize(cross(dir2, dir2p));
-            let reference = if h2.fprev != -1 { self.face_normal(h2.fprev as usize) } else { return Err(vertex_normal_refusal()) };
+            let reference = if h2.fprev != -1 { self.face_normal(h2.fprev as usize) } else { self.vertex_normal(v) };
             if dot(n2, reference) < 0.0 {
                 n2 = neg(n2);
             }
@@ -1061,7 +1060,10 @@ impl<'a> Bevel<'a> {
             }
             let mut best = -1i64;
             for &f in self.edge_faces.of(halves[i].e) {
-                if self.edge_faces.of(halves[j].e).contains(&f) && self.ranges[f].clone().any(|c| self.mesh.corner_verts[c] == v) {
+                // Two edges share both their faces: each side takes its own, as `bmesh.ops.bevel` does. The
+                // node takes one face for both, and its cut leaves the surface.
+                let is_taken = halves.iter().any(|h| h.fnext == f as i64);
+                if !is_taken && self.edge_faces.of(halves[j].e).contains(&f) && self.ranges[f].clone().any(|c| self.mesh.corner_verts[c] == v) {
                     best = f as i64;
                 }
             }
@@ -1670,14 +1672,14 @@ impl<'a> Bevel<'a> {
         1
     }
 
-    /// `pipe_test`: whether `bv` is a pipe, two collinear bevelled edges with others across them.
-    fn is_pipe(&self, bv: &BevVert) -> bool {
+    /// `pipe_test`: the boundary vertex whose bevelled edge is one of the two collinear bevelled edges of a pipe, with others across them; `None` for no pipe.
+    fn pipe_test(&self, bv: &BevVert) -> Option<usize> {
         let n = bv.bounds.len();
         if !(3..=4).contains(&n) || !(3..=4).contains(&bv.selcount) {
-            return false;
+            return None;
         }
         let bv_co = self.position(bv.v);
-        let mut dir1 = None;
+        let mut found = None;
         for b in 0..n {
             let (b2, b3) = ((b + 1) % n, (b + 2) % n);
             let (e1, e2, e3) = (bv.bounds[b].ebev, bv.bounds[b2].ebev, bv.bounds[b3].ebev);
@@ -1687,13 +1689,13 @@ impl<'a> Bevel<'a> {
                 let d1 = normalize(sub(bv_co, co1));
                 let d3 = normalize(sub(co3, bv_co));
                 if angle_between(d1, d3) < EPSILON_ANG {
-                    dir1 = Some(d1);
+                    found = Some((b, d1));
                     break;
                 }
             }
         }
-        let Some(dir1) = dir1 else { return false };
-        bv.edges.iter().all(|h| h.fnext < 0 || dot(dir1, self.face_normal(h.fnext as usize)).abs() <= EPSILON_BIG)
+        let (b, dir1) = found?;
+        bv.edges.iter().all(|h| h.fnext < 0 || dot(dir1, self.face_normal(h.fnext as usize)).abs() <= EPSILON_BIG).then_some(b)
     }
 
     fn build_vmesh(&mut self, bv: &mut BevVert) -> Result<(), String> {
@@ -1800,13 +1802,14 @@ impl<'a> Bevel<'a> {
                 }
             }
             Kind::Adj => {
-                if self.is_pipe(bv) {
-                    return Err("unsupported: bevel of a pipe vertex".to_owned());
-                }
                 let profiles: Vec<Profile> = bv.bounds.iter().map(|b| b.profile.clone()).collect();
                 let ring = grid::Ring { profiles: &profiles, spacing: &self.spacing, segments: ns };
                 let v_co = self.position(bv.v);
-                let adj = if n == 3 && self.tri_corner_test(bv) != -1 {
+                let pipe = if ns > 1 { self.pipe_test(bv) } else { None };
+                let adj = if let Some(b) = pipe {
+                    let edir = sub(v_co, self.position(self.other(bv.edges[bv.bounds[b].ebev].e, bv.v)));
+                    grid::pipe_adj_vmesh(&ring, v_co, ns, &profiles[b], edir)
+                } else if n == 3 && self.tri_corner_test(bv) != -1 {
                     let mat = grid::unit_cube_map(bv.bounds[0].co, bv.bounds[1].co, bv.bounds[2].co, v_co);
                     let mut corner = grid::cube_corner(&self.spacing, self.pro_super_r, ns);
                     for co in corner.co.iter_mut() {
@@ -2250,18 +2253,9 @@ pub fn bevel_edges(mesh: &IndexedMesh, width_attribute: &str, segments: usize, s
         killed_verts: vec![false; nv],
         killed_edges: vec![false; ne],
         killed_faces: vec![false; nf],
+        vertex_normals: std::cell::OnceCell::new(),
     };
     if !bevel.uv_maps.is_empty() {
-        for v in 0..nv {
-            let corners = bevel.vert_corners.of(v);
-            let near = |a: usize, b: usize, layer: usize| {
-                let (x, y) = (bevel.uv(layer, a), bevel.uv(layer, b));
-                x != y && (x[0] - y[0]).abs() < 0.0001 && (x[1] - y[1]).abs() < 0.0001
-            };
-            if bevel.uv_maps.iter().any(|&layer| corners.iter().enumerate().any(|(i, &a)| corners[..i].iter().any(|&b| near(a, b, layer)))) {
-                return Err("unsupported: bevel of a UV map with a seam under 1e-4 (Blender merges those across the mesh)".to_owned());
-            }
-        }
         if segments % 2 == 1 {
             bevel.face_component = bevel.uv_components();
         }
@@ -2381,12 +2375,13 @@ impl Bevel<'_> {
         if !self.uv_layers.is_empty() {
             let weights = self.corner_weights();
             for &layer in &self.uv_layers {
-                let name = mesh.attributes[layer].name.clone();
-                if mesh.attributes[layer].data_type == "FLOAT2" {
-                    out.replaced.push((name, Values::Float(self.uv_values(layer, out.mesh.corner_verts.len() - self.new_corner_verts.len(), &weights))));
+                let a = &mesh.attributes[layer];
+                let values = if a.data_type == "FLOAT2" {
+                    Values::Float(self.uv_values(layer, out.mesh.corner_verts.len() - self.new_corner_verts.len(), &weights))
                 } else {
-                    out.replaced.push((name, Values::Bool(self.bool_values(layer, &weights))));
-                }
+                    Values::Bool(self.bool_values(layer, &weights))
+                };
+                out.replaced.push(Attribute { name: a.name.clone(), domain: a.domain.clone(), data_type: a.data_type.clone(), width: a.width, values });
             }
         }
         out.cleared = self.cleared.iter().map(|&(name, e)| (name, surviving_edges + e - ne)).collect();

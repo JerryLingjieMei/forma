@@ -11,9 +11,11 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 pub mod bevel;
+pub mod bridge;
+pub mod bullet;
 pub mod bmesh;
-pub mod chain;
 pub mod components;
+pub mod connect;
 pub mod cube_uv;
 pub mod cut;
 pub mod decimate;
@@ -22,12 +24,18 @@ pub mod hull;
 pub mod merge;
 pub mod normals;
 pub mod offset;
+pub mod ops;
 pub mod poke;
 pub mod quads;
+pub mod ray;
+pub mod scanfill;
+pub mod skin;
 pub mod sample;
 pub mod smooth;
 pub mod spin;
 pub mod subset;
+pub mod subsurf;
+pub mod wirefill;
 pub mod transform;
 
 /// The weighted input elements one result element comes from.
@@ -73,6 +81,11 @@ impl Attribute {
     /// This attribute's name, domain, type and width with no values.
     fn clone_meta(&self) -> Attribute {
         Attribute { name: self.name.clone(), domain: self.domain.clone(), data_type: self.data_type.clone(), width: self.width, values: Values::Bool(Vec::new()) }
+    }
+
+    /// A boolean layer, one value per element of `domain`.
+    fn flags(name: &str, domain: &str, values: Vec<bool>) -> Attribute {
+        Attribute { name: name.into(), domain: domain.into(), data_type: "BOOLEAN".into(), width: 1, values: Values::Bool(values) }
     }
 
     /// A new attribute of zeros over `count` elements.
@@ -218,10 +231,10 @@ pub struct Sourced {
     /// them in.
     #[serde(skip)]
     pub cleared: Vec<(&'static str, usize)>,
-    /// Attributes (name, values over the result) the operation computes itself, replacing what
-    /// `apply` would carry in.
+    /// Attributes over the result the operation computes itself: each replaces what `apply` would
+    /// carry in under its name, or is added.
     #[serde(skip)]
-    pub replaced: Vec<(String, Values)>,
+    pub replaced: Vec<Attribute>,
 }
 
 impl Sourced {
@@ -314,9 +327,10 @@ impl Sourced {
                 other => Err(format!("attribute {} has domain {other}", a.name)),
             })
             .collect::<Result<_, _>>()?;
-        for (name, values) in std::mem::take(&mut self.replaced) {
-            if let Some(a) = self.mesh.attributes.iter_mut().find(|a| a.name == name) {
-                a.values = values;
+        for computed in std::mem::take(&mut self.replaced) {
+            match self.mesh.attributes.iter_mut().find(|a| a.name == computed.name) {
+                Some(carried) => *carried = computed,
+                None => self.mesh.attributes.push(computed),
             }
         }
         for &(name, e) in &self.cleared {
@@ -486,69 +500,62 @@ impl IndexedMesh {
         users
     }
 
-    /// `self` then `other`, as Join Geometry joins two meshes: elements and selection in that order,
-    /// an attribute one side lacks filled with zeros there. An attribute both carry with a different
-    /// domain, type or width is refused.
+    /// `self` then `other`, as Join Geometry joins two meshes (see [`IndexedMesh::joined_all`]).
     pub fn joined(&self, other: &IndexedMesh) -> Result<IndexedMesh, String> {
-        let (nv, ne) = (self.positions.len(), self.edges.len());
-        let count = |mesh: &IndexedMesh, domain: &str| match domain {
-            "POINT" => Ok(mesh.positions.len()),
-            "EDGE" => Ok(mesh.edges.len()),
-            "FACE" => Ok(mesh.face_sizes.len()),
-            "CORNER" => Ok(mesh.corner_verts.len()),
-            _ => Err(format!("unsupported: join attribute domain {domain}")),
-        };
-        let zeros = |like: &Values, n: usize| match like {
-            Values::Float(_) => Values::Float(vec![0.0; n]),
-            Values::Int(_) => Values::Int(vec![0; n]),
-            Values::Bool(_) => Values::Bool(vec![false; n]),
-        };
-        let mut attributes = Vec::new();
-        let names: Vec<&str> = self.attributes.iter().chain(&other.attributes).map(|a| a.name.as_str()).collect();
-        for (k, name) in names.iter().enumerate() {
-            if names[..k].contains(name) {
-                continue;
+        Self::joined_all(&[self, other])
+    }
+
+    /// `parts` in order, as Join Geometry joins them, in one pass: elements and selection in that order, an
+    /// attribute some part lacks filled with zeros there. An attribute carried with a different domain, type or
+    /// width is refused.
+    pub fn joined_all(parts: &[&IndexedMesh]) -> Result<IndexedMesh, String> {
+        let count = |mesh: &IndexedMesh, domain: &str| mesh.count(domain).ok_or_else(|| format!("unsupported: join attribute domain {domain}"));
+        let mut names: Vec<&str> = Vec::new();
+        for a in parts.iter().flat_map(|p| &p.attributes) {
+            if !names.contains(&a.name.as_str()) {
+                names.push(&a.name);
             }
-            let (a, b) = (self.attributes.iter().find(|x| x.name == *name), other.attributes.iter().find(|x| x.name == *name));
-            let like = a.or(b).unwrap();
-            if let (Some(a), Some(b)) = (a, b) {
-                if (a.domain.as_str(), a.data_type.as_str(), a.width) != (b.domain.as_str(), b.data_type.as_str(), b.width) {
-                    return Err(format!("unsupported: join attribute {name} differs in domain or type"));
+        }
+        let mut attributes = Vec::new();
+        for name in names {
+            let carriers: Vec<Option<&Attribute>> = parts.iter().map(|p| p.attributes.iter().find(|a| a.name == name)).collect();
+            let like = carriers.iter().flatten().next().expect("a named attribute has a carrier");
+            let mut values = match like.values {
+                Values::Float(_) => Values::Float(Vec::new()),
+                Values::Int(_) => Values::Int(Vec::new()),
+                Values::Bool(_) => Values::Bool(Vec::new()),
+            };
+            for (part, at) in parts.iter().zip(&carriers) {
+                let n = count(part, &like.domain)? * like.width;
+                match (at, &mut values) {
+                    (Some(a), _) if (a.domain.as_str(), a.data_type.as_str(), a.width) != (like.domain.as_str(), like.data_type.as_str(), like.width) => {
+                        return Err(format!("unsupported: join attribute {name} differs in domain or type"));
+                    }
+                    (Some(a), Values::Float(x)) => match &a.values { Values::Float(y) => x.extend(y), _ => return Err(format!("unsupported: join attribute {name} differs in type")) },
+                    (Some(a), Values::Int(x)) => match &a.values { Values::Int(y) => x.extend(y), _ => return Err(format!("unsupported: join attribute {name} differs in type")) },
+                    (Some(a), Values::Bool(x)) => match &a.values { Values::Bool(y) => x.extend(y), _ => return Err(format!("unsupported: join attribute {name} differs in type")) },
+                    (None, Values::Float(x)) => x.resize(x.len() + n, 0.0),
+                    (None, Values::Int(x)) => x.resize(x.len() + n, 0),
+                    (None, Values::Bool(x)) => x.resize(x.len() + n, false),
                 }
             }
-            let side = |at: Option<&Attribute>, mesh: &IndexedMesh| -> Result<Values, String> {
-                Ok(match at {
-                    Some(at) => at.values.clone(),
-                    None => zeros(&like.values, count(mesh, &like.domain)? * like.width),
-                })
-            };
-            let values = match (side(a, self)?, side(b, other)?) {
-                (Values::Float(mut x), Values::Float(y)) => { x.extend(y); Values::Float(x) }
-                (Values::Int(mut x), Values::Int(y)) => { x.extend(y); Values::Int(x) }
-                (Values::Bool(mut x), Values::Bool(y)) => { x.extend(y); Values::Bool(x) }
-                _ => return Err(format!("unsupported: join attribute {name} differs in type")),
-            };
-            attributes.push(Attribute { values, ..like.clone() });
+            attributes.push(Attribute { values, ..(*like).clone() });
         }
         let select = std::array::from_fn(|d| {
-            let (x, y) = (&self.select[d], &other.select[d]);
-            if x.is_empty() && y.is_empty() {
+            if parts.iter().all(|p| p.select[d].is_empty()) {
                 return Vec::new();
             }
-            let n = [nv, ne, self.face_sizes.len()][d];
-            let m = [other.positions.len(), other.edges.len(), other.face_sizes.len()][d];
-            let pad = |t: &Vec<bool>, n: usize| if t.is_empty() { vec![false; n] } else { t.clone() };
-            [pad(x, n), pad(y, m)].concat()
+            parts.iter().flat_map(|p| if p.select[d].is_empty() { vec![false; [p.positions.len(), p.edges.len(), p.face_sizes.len()][d]] } else { p.select[d].clone() }).collect::<Vec<bool>>()
         });
-        let joined = IndexedMesh {
-            positions: [self.positions.clone(), other.positions.clone()].concat(),
-            edges: self.edges.iter().copied().chain(other.edges.iter().map(|&[a, b]| [a + nv, b + nv])).collect(),
-            face_sizes: [self.face_sizes.clone(), other.face_sizes.clone()].concat(),
-            corner_verts: self.corner_verts.iter().copied().chain(other.corner_verts.iter().map(|&v| v + nv)).collect(),
-            corner_edges: self.corner_edges.iter().copied().chain(other.corner_edges.iter().map(|&e| e + ne)).collect(),
-            select,
-            attributes,
-        };
+        let mut joined = IndexedMesh { select, attributes, ..Default::default() };
+        for p in parts {
+            let (nv, ne) = (joined.positions.len(), joined.edges.len());
+            joined.positions.extend_from_slice(&p.positions);
+            joined.edges.extend(p.edges.iter().map(|&[a, b]| [a + nv, b + nv]));
+            joined.face_sizes.extend_from_slice(&p.face_sizes);
+            joined.corner_verts.extend(p.corner_verts.iter().map(|&v| v + nv));
+            joined.corner_edges.extend(p.corner_edges.iter().map(|&e| e + ne));
+        }
         joined.validate()?;
         Ok(joined)
     }
@@ -589,40 +596,17 @@ impl IndexedMesh {
         }
     }
 
-    /// Attribute edits, keeping the topology: `attribute_add` (name, domain, data type, width) adds
-    /// zeros unless the attribute exists; `attribute_remove` (name) removes it; `attribute_fill`
-    /// (name, domain, data type, width, mask or null for every element, value) sets the masked
-    /// elements to `value`, adding the attribute as zeros at the end first when it is missing;
-    /// `attribute_uv_cube_project` (UV layer name, face mask) writes cube projection UVs (`cube_uv`).
-    pub(crate) fn edit_attribute(&mut self, op: &str, args: Vec<Value>) -> Result<(), String> {
-        match op {
-            "attribute_add" => {
-                let (name, domain, data_type, width): (String, String, String, usize) = take(op, args)?;
-                self.attribute(name, domain, data_type, width)?;
-            }
-            "attribute_uv_cube_project" => {
-                let (name, faces): (String, Vec<bool>) = take(op, args)?;
-                cube_uv::cube_project(self, &name, &faces)?;
-            }
-            "attribute_remove" => {
-                let (name,): (String,) = take(op, args)?;
-                self.attributes.retain(|a| a.name != name);
-            }
-            "attribute_fill" => {
-                let (name, domain, data_type, width, mask, value): (String, String, String, usize, Option<Vec<bool>>, f64) = take(op, args)?;
-                let a = self.attribute(name, domain, data_type, width)?;
-                let count = a.values.len() / a.width;
-                if let Some(mask) = &mask {
-                    check(mask, count, "attribute_fill")?;
-                }
-                let chosen = |i: usize| mask.as_ref().is_none_or(|m| m[i / width]);
-                match &mut a.values {
-                    Values::Float(v) => v.iter_mut().enumerate().filter(|(i, _)| chosen(*i)).for_each(|(_, x)| *x = value as f32),
-                    Values::Int(v) => v.iter_mut().enumerate().filter(|(i, _)| chosen(*i)).for_each(|(_, x)| *x = value as i32),
-                    Values::Bool(v) => v.iter_mut().enumerate().filter(|(i, _)| chosen(*i)).for_each(|(_, x)| *x = value != 0.0),
-                }
-            }
-            _ => return Err(format!("unknown Forma mesh operation {op}")),
+    /// Set the masked elements (every one without a mask) of attribute `name` to `value`.
+    pub fn fill_attribute(&mut self, name: String, domain: String, data_type: String, width: usize, mask: Option<&[bool]>, value: f64) -> Result<(), String> {
+        let a = self.attribute(name, domain, data_type, width)?;
+        if let Some(mask) = mask {
+            check(mask, a.values.len() / a.width, "attribute_fill")?;
+        }
+        let chosen = |i: usize| mask.is_none_or(|m| m[i / width]);
+        match &mut a.values {
+            Values::Float(v) => v.iter_mut().enumerate().filter(|(i, _)| chosen(*i)).for_each(|(_, x)| *x = value as f32),
+            Values::Int(v) => v.iter_mut().enumerate().filter(|(i, _)| chosen(*i)).for_each(|(_, x)| *x = value as i32),
+            Values::Bool(v) => v.iter_mut().enumerate().filter(|(i, _)| chosen(*i)).for_each(|(_, x)| *x = value != 0.0),
         }
         Ok(())
     }
@@ -770,6 +754,7 @@ impl Packed {
 #[derive(Clone, Copy)]
 enum Dtype {
     Bool,
+    U1,
     I4,
     U4,
     I8,
@@ -782,6 +767,7 @@ impl Dtype {
     fn parse(dtype: &str) -> Option<Self> {
         Some(match dtype {
             "|b1" => Self::Bool,
+            "|u1" => Self::U1,
             "<i4" => Self::I4,
             "<u4" => Self::U4,
             "<i8" => Self::I8,
@@ -794,7 +780,7 @@ impl Dtype {
 
     fn size(self) -> usize {
         match self {
-            Self::Bool => 1,
+            Self::Bool | Self::U1 => 1,
             Self::I4 | Self::U4 | Self::F4 => 4,
             Self::I8 | Self::U8 | Self::F8 => 8,
         }
@@ -861,6 +847,7 @@ impl<'de> Deserializer<'de> for Element<'_> {
         let Self { array, at } = self;
         match array.dtype {
             Dtype::Bool => visitor.visit_bool(array.data[at] != 0),
+            Dtype::U1 => visitor.visit_u32(array.data[at] as u32),
             Dtype::I4 => visitor.visit_i32(i32::from_le_bytes(array.bytes(at))),
             Dtype::U4 => visitor.visit_u32(u32::from_le_bytes(array.bytes(at))),
             Dtype::I8 => visitor.visit_i64(i64::from_le_bytes(array.bytes(at))),
@@ -1043,95 +1030,9 @@ pub fn mesh_arg(arg: Value, input: &Unpacked) -> Result<IndexedMesh, String> {
     }
 }
 
-/// Run mesh-to-mesh operation `op` on `mesh` with its remaining JSON arguments: the one dispatch the
-/// C ABI and chain steps share. The result carries the selection and every attribute; the
-/// `attribute_*` ops keep the topology and edit attributes (`IndexedMesh::edit_attribute`).
-pub fn apply(op: &str, mesh: &IndexedMesh, args: Vec<Value>, input: &Unpacked) -> Result<Sourced, String> {
-    apply_with(op, mesh, args, input, &no_ops)
-}
-
-/// A mesh operation the caller provides, by name: `None` when it has none of that name.
-pub type Ops<'o> = dyn Fn(&str, &IndexedMesh, &[Value], &Unpacked) -> Option<Result<Sourced, String>> + 'o;
-
-fn no_ops(_: &str, _: &IndexedMesh, _: &[Value], _: &Unpacked) -> Option<Result<Sourced, String>> {
-    None
-}
-
-/// [`apply`] where `ops` answers first: a caller's own operations get the same selection settling
-/// and attribute carrying as the built-in ones.
-pub fn apply_with(op: &str, mesh: &IndexedMesh, args: Vec<Value>, input: &Unpacked, ops: &Ops) -> Result<Sourced, String> {
-    let (mut out, edit) = if op.starts_with("attribute_") {
-        (Sourced::identity(mesh), Some(args))
-    } else {
-        let built = match ops(op, mesh, &args, input) {
-            Some(result) => result?,
-            None => dispatch(op, mesh, args, input)?,
-        };
-        (built, None)
-    };
-    out.settle_select(mesh);
-    out.carry_attributes(mesh)?;
-    if let Some(args) = edit {
-        out.mesh.edit_attribute(op, args)?;
-    }
-    Ok(out)
-}
-
-fn take<A: DeserializeOwned>(op: &str, args: Vec<Value>) -> Result<A, String> {
-    serde_json::from_value(Value::Array(args)).map_err(|e| format!("invalid {op} arguments: {e}"))
-}
-
-fn dispatch(op: &str, mesh: &IndexedMesh, args: Vec<Value>, input: &Unpacked) -> Result<Sourced, String> {
-    let v3 = Vec3::from_array;
-    match op {
-        "solidify" => input.take(op, &Value::Array(args)).and_then(|p: (f64, f64, bool, bool, f64, bool, Option<f64>)| offset::solidify(mesh, p.0, p.1, p.2, p.3, p.4, p.5, p.6)),
-        "inset" => input.take(op, &Value::Array(args)).and_then(|p: (Vec<bool>, offset::Inset)| offset::inset(mesh, &p.0, p.1)),
-        "extrude_region" => input.take(op, &Value::Array(args)).and_then(|p: (Vec<bool>, [f64; 3])| offset::extrude_region(mesh, &p.0, |_| v3(p.1))),
-        "extrude_shrink_fatten" => input.take(op, &Value::Array(args)).and_then(|p: (Vec<bool>, f64, bool)| offset::extrude_shrink_fatten(mesh, &p.0, p.1, p.2)),
-        "extrude_edges" => input.take(op, &Value::Array(args)).and_then(|p: (Vec<bool>, [f64; 3])| offset::extrude_edges(mesh, &p.0, v3(p.1))),
-        "spin_duplicate" => input.take(op, &Value::Array(args)).and_then(|p: (usize, f64, [f64; 3])| spin::spin_duplicate(mesh, p.0, p.1, p.2)),
-        "bevel_edges" => input.take(op, &Value::Array(args)).and_then(|p: (String, usize, f64)| bevel::bevel_edges(mesh, &p.0, p.1, p.2 as f32)),
-        "decimate_collapse" => input.take(op, &Value::Array(args)).and_then(|p: (f64,)| decimate::decimate_collapse(mesh, p.0)),
-        "tris_to_quads" => input.take(op, &Value::Array(args)).and_then(|p: (Vec<bool>, f64, f64)| quads::tris_convert_to_quads(mesh, &p.0, p.1, p.2)),
-        "poke" => input.take(op, &Value::Array(args)).and_then(|p: (Vec<bool>, String)| poke::poke(mesh, &p.0, &p.1)),
-        "edge_split" => input.take(op, &Value::Array(args)).and_then(|p: (bool, f64, bool)| bmesh::edge_split(mesh, p.0, p.1, p.2)),
-        "select_nth" => input.take(op, &Value::Array(args)).and_then(|p: (i64, i64, i64, i64)| bmesh::select_nth_faces(mesh, p.0, p.1, p.2, p.3)),
-        "rotate" => input.take(op, &Value::Array(args)).and_then(|p: (Vec<bool>, usize, f64)| transform::rotate(mesh, &p.0, p.1, p.2)),
-        "translate" => input.take(op, &Value::Array(args)).and_then(|p: (Vec<bool>, [f64; 3])| transform::translate(mesh, &p.0, p.1)),
-        "recalc_normals" => input.take(op, &Value::Array(args)).and_then(|p: (Vec<bool>, bool)| normals::recalc_normals(mesh, &p.0, p.1)),
-        "vertices_smooth" => input.take(op, &Value::Array(args)).and_then(|p: (Vec<bool>, f64, usize, [bool; 3])| smooth::vertices_smooth(mesh, &p.0, p.1, p.2, p.3)),
-        "smooth_modifier" => input.take(op, &Value::Array(args)).and_then(|p: (usize, f64)| smooth::smooth_modifier(mesh, p.0, p.1)),
-        "displace" => input.take(op, &Value::Array(args)).and_then(|p: (usize, f64, f64)| smooth::displace(mesh, p.0, p.1, p.2)),
-        "shrinkwrap" => {
-            let [target, weights]: [Value; 2] = args.try_into().map_err(|_| "shrinkwrap takes a target mesh and weights".to_string())?;
-            let weights: Option<Vec<f32>> = input.take(op, &weights)?;
-            smooth::shrinkwrap(mesh, &mesh_arg(target, input)?, weights)
-        }
-        "flip_faces" => input.take(op, &Value::Array(args)).and_then(|p: (Vec<bool>,)| transform::flip_faces(mesh, &p.0)),
-        "affine" => input.take(op, &Value::Array(args)).and_then(|p: ([[f64; 4]; 3],)| transform::affine(mesh, p.0)),
-        "select" => input.take(op, &Value::Array(args)).and_then(|p: (Option<Vec<bool>>, Option<Vec<bool>>, Option<Vec<bool>>)| subset::select(mesh, p.0, p.1, p.2)),
-        "mirror" => input.take(op, &Value::Array(args)).and_then(|p: ([bool; 3],)| transform::mirror(mesh, p.0)),
-        "array" => input.take(op, &Value::Array(args)).and_then(|p: (usize, [f64; 3])| transform::array(mesh, p.0, v3(p.1))),
-        "delete" => input.take(op, &Value::Array(args)).and_then(|p: (String, String, Vec<bool>)| subset::delete(mesh, &p.0, &p.1, &p.2)),
-        "duplicate" => input.take(op, &Value::Array(args)).and_then(|p: (String, Vec<bool>)| subset::duplicate(mesh, &p.0, &p.1)),
-        "triangulate" => input.take(op, &Value::Array(args)).and_then(|p: (String, bool, usize, Option<Vec<bool>>)| cut::triangulate(mesh, &p.0, p.1, p.2, p.3.as_deref())),
-        "bisect" => input.take(op, &Value::Array(args)).and_then(|p: (Vec<bool>, bool, [f64; 3], [f64; 3], [f64; 3], bool, bool, bool, f64)| {
-            let local = [0, 1, 2].map(|k| (p.2[k] as f32 - p.3[k] as f32) as f64);
-            cut::bisect(mesh, &p.0, p.1, v3(local), v3(p.4), p.5, p.6, p.7, p.8)
-        }),
-        "subdivide" => input.take(op, &Value::Array(args)).and_then(|p: (Vec<bool>, usize)| cut::subdivide(mesh, &p.0, p.1)),
-        "dissolve_limited" => input.take(op, &Value::Array(args)).and_then(|p: (Option<Vec<bool>>, f64)| merge::dissolve_limited(mesh, p.0.as_deref(), p.1)),
-        "dissolve_verts" => input.take(op, &Value::Array(args)).and_then(|p: (Vec<bool>,)| merge::dissolve_verts(mesh, &p.0)),
-        "weld" => input.take(op, &Value::Array(args)).and_then(|p: (f64, Option<Vec<bool>>, bool)| merge::weld(mesh, p.0, p.1.as_deref(), p.2)),
-        "edge_face_add" => input.take(op, &Value::Array(args)).and_then(|p: (Vec<bool>,)| merge::edge_face_add(mesh, &p.0)),
-        "convex_hull" => input.take(op, &Value::Array(args)).and_then(|p: (Option<(f64, f64)>,)| hull::convex_hull(mesh, p.0)),
-        _ => Err(format!("unknown Forma mesh operation {op}")),
-    }
-}
-
-/// Run mesh operation `op` on its argument tuple, JSON or `Packed`: the one entry the C ABI
-/// (`sculta_mesh_op`) and every transport call. Mesh operations and chains return `Packed` bytes,
-/// the rest JSON. An unknown operation is an error.
+/// Run operation `op` on its argument tuple, JSON or `Packed`: the one entry the C ABI
+/// (`sculta_mesh_op`) and every transport call. An unknown operation is an error. Mesh operators are
+/// not here: an application runs them from their table ([`ops`]) on the object it holds.
 pub fn run(op: &str, input: &[u8]) -> Result<Vec<u8>, String> {
     let packed = &if input.starts_with(b"FMB1") { Unpacked::read(input)? } else { Unpacked::json(input)? };
     let args = &packed.args;
@@ -1147,35 +1048,30 @@ pub fn run(op: &str, input: &[u8]) -> Result<Vec<u8>, String> {
             out.put("normals".into(), "<f4", 3, nearest.normals.iter().flatten().flat_map(|x| x.to_le_bytes()).collect(), 4);
             Ok(out.finish(serde_json::Map::new()))
         }
+        "ray_cast" => {
+            let p: (Vec<[f64; 3]>, Vec<usize>, Vec<usize>, Vec<[f64; 3]>, Vec<[f64; 3]>, f64) = packed.take(op, args)?;
+            let hits = ray::ray_cast(&p.0, &p.1, &p.2, &p.3, &p.4, p.5)?;
+            let mut out = Packed::default();
+            out.put("distances".into(), "<f4", 1, hits.iter().flat_map(|h| h.unwrap_or(f32::NAN).to_le_bytes()).collect(), 4);
+            Ok(out.finish(serde_json::Map::new()))
+        }
+        "ray_first_hits" => {
+            let p: (Vec<[f64; 3]>, Vec<usize>, Vec<usize>, Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<f64>) = packed.take(op, args)?;
+            let hits = ray::first_hits(&p.0, &p.1, &p.2, &p.3, &p.4, &p.5)?;
+            let mut out = Packed::default();
+            let f32s = |value: &dyn Fn(&ray::Hit) -> Vec<f32>, width: usize| -> Vec<u8> { hits.iter().flat_map(|h| h.as_ref().map_or(vec![f32::NAN; width], value)).flat_map(|x| x.to_le_bytes()).collect() };
+            out.put("distances".into(), "<f4", 1, f32s(&|h| vec![h.distance], 1), 4);
+            out.put("locations".into(), "<f4", 3, f32s(&|h| h.location.to_vec(), 3), 4);
+            out.put("normals".into(), "<f4", 3, f32s(&|h| h.normal.to_vec(), 3), 4);
+            out.indices("faces".into(), 1, hits.iter().map(|h| h.as_ref().map_or(usize::MAX, |h| h.face)));
+            Ok(out.finish(serde_json::Map::new()))
+        }
         "component_labels" => {
             let p: (Vec<[usize; 2]>, usize) = packed.take(op, args)?;
             let mut out = Packed::default();
             out.indices("labels".into(), 1, components::component_labels(&p.0, p.1)?.into_iter());
             Ok(out.finish(serde_json::Map::new()))
         }
-        "separate_loose" => {
-            let p: (Value,) = packed.take(op, args)?;
-            let mut out = Packed::default();
-            let mut parts = Vec::new();
-            for (k, part) in bmesh::separate_loose(&mesh_arg(p.0, packed)?)?.into_iter().enumerate() {
-                let mut mesh = part.mesh;
-                mesh.edit_mode_written()?;
-                parts.push(serde_json::json!({"attributes": out.mesh(&format!("parts/{k}/"), &mesh)}));
-            }
-            Ok(out.finish(serde_json::Map::from_iter([("parts".to_owned(), Value::from(parts))])))
-        }
-        "chain" => {
-            let (mesh, steps): (Value, Vec<chain::Step>) = serde_json::from_value(args.clone()).map_err(|e| format!("invalid chain: {e}"))?;
-            let mut out = Packed::default();
-            let attributes = out.mesh("", &chain::run(mesh_arg(mesh, packed)?, steps, packed)?);
-            Ok(out.finish(serde_json::Map::from_iter([("attributes".to_owned(), attributes)])))
-        }
-        _ => {
-            let mut p: Vec<Value> = packed.take(op, args)?;
-            let mesh = mesh_arg(if p.is_empty() { Value::Null } else { p.remove(0) }, packed)?;
-            let mut out = Packed::default();
-            let attributes = out.mesh("", &apply(op, &mesh, p, packed)?.mesh);
-            Ok(out.finish(serde_json::Map::from_iter([("attributes".to_owned(), attributes)])))
-        }
+        _ => Err(format!("unknown Forma operation {op}")),
     }
 }

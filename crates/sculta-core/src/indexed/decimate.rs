@@ -9,7 +9,7 @@
 use super::heap::Heap;
 use super::offset::{face_normal32, mesh_vertex_normals32};
 use super::sample::{cross, dot, sub, F3};
-use super::{IndexedMesh, Row, Sourced, Values};
+use super::{Attribute, IndexedMesh, Row, Sourced, Values};
 use crate::math::Vec3;
 
 const COST_INVALID: f32 = f32::MAX;
@@ -92,6 +92,9 @@ struct Bm {
     ends: Vec<[usize; 2]>,
     esel: Vec<bool>,
     erow: Vec<Row>,
+    /// `sharp_edge`, BMesh's flag on the edge itself, not custom data: it stays on the edge a collapse keeps, but a merge of the
+    /// two edges of a collapsed triangle leaves the surviving one sharp only where both were. Empty when the mesh has no `sharp_edge`.
+    sharp: Vec<bool>,
     ealive: Vec<bool>,
     /// Per edge: its loops from `e->l` on.
     radial: Vec<Vec<usize>>,
@@ -236,6 +239,9 @@ impl Bm {
     fn create_edge(&mut self, a: usize, b: usize) -> usize {
         self.ends.push([a, b]);
         self.esel.push(false);
+        if !self.sharp.is_empty() {
+            self.sharp.push(false);
+        }
         self.erow.push(Row::new());
         self.ealive.push(true);
         self.radial.push(Vec::new());
@@ -273,6 +279,7 @@ impl Bm {
             ends: mesh.edges.clone().into_iter().map(|[a, b]| [a, b]).collect(),
             esel: (0..ne).map(|e| mesh.select[1].get(e).copied().unwrap_or(false)).collect(),
             erow: (0..ne).map(single).collect(),
+            sharp: mesh.attributes.iter().find(|a| a.name == "sharp_edge" && a.domain == "EDGE").map_or_else(Vec::new, |a| match &a.values { Values::Bool(v) => v.clone(), _ => Vec::new() }),
             ealive: vec![true; ne],
             radial: vec![Vec::new(); ne],
             lv: Vec::new(),
@@ -293,7 +300,7 @@ impl Bm {
             free_faces: Vec::new(),
             totface: nf,
             do_vert: mesh.attributes.iter().any(|a| a.domain == "POINT"),
-            do_edge: mesh.attributes.iter().any(|a| a.domain == "EDGE"),
+            do_edge: mesh.attributes.iter().any(|a| a.domain == "EDGE" && a.name != "sharp_edge"),
             do_loop: uv_layer.is_some(),
         };
         for (e, &[a, b]) in mesh.edges.iter().enumerate() {
@@ -327,49 +334,6 @@ impl Bm {
 
     // ---- triangulation -------------------------------------------------------------------
 
-    /// `BLI_polyfill_edge_calc_rotate_beauty__area` through `BM_verts_calc_rotate_beauty`.
-    fn rotate_beauty(&self, vs: [usize; 4]) -> f32 {
-        let [v1, v2, v3, v4] = vs.map(|v| self.co[v]);
-        let cross_tri = |a: F3, b: F3, c: F3| cross(sub(a, b), sub(b, c));
-        let (no_a, no_b) = (cross_tri(v2, v3, v4), cross_tri(v2, v4, v1));
-        let no = [no_a[0] + no_b[0], no_a[1] + no_b[1], no_a[2] + no_b[2]];
-        let d = dot(no, no);
-        let (no, no_scale) = if d > 1.0e-35 {
-            let s = d.sqrt();
-            (no.map(|x| x * (1.0 / s)), s)
-        } else {
-            return f32::MAX;
-        };
-        let f = no[0] * no[0] + no[1] * no[1];
-        let (b0, b1) = if f > f32::EPSILON {
-            let d = 1.0 / f.sqrt();
-            let b0 = [no[1] * d, -no[0] * d, 0.0];
-            (b0, [-no[2] * b0[1], no[2] * b0[0], no[0] * b0[1] - no[1] * b0[0]])
-        } else {
-            ([if no[2] < 0.0 { -1.0 } else { 1.0 }, 0.0, 0.0], [0.0, 1.0, 0.0])
-        };
-        let flat = |p: F3| [b0[0] * p[0] + b0[1] * p[1] + b0[2] * p[2], b1[0] * p[0] + b1[1] * p[1] + b1[2] * p[2]];
-        let [v1, v2, v3, v4] = [v1, v2, v3, v4].map(flat);
-        let cross2 = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| (a[0] - b[0]) * (b[1] - c[1]) + (a[1] - b[1]) * (c[0] - b[0]);
-        let sign = |a: f32| (a > 1e-5) as i32 - (a < -1e-5) as i32;
-        if sign(cross2(v2, v3, v4) / no_scale) + sign(cross2(v2, v4, v1) / no_scale) == 0 {
-            return f32::MAX;
-        }
-        let eps_zero_area = 1e-12f32;
-        let (a234, a241, a123, a134) = (cross2(v2, v3, v4), cross2(v2, v4, v1), cross2(v1, v2, v3), cross2(v1, v3, v4));
-        if (a123 >= 0.0) != (a134 >= 0.0) || a123.abs() <= eps_zero_area || a134.abs() <= eps_zero_area {
-            return f32::MAX;
-        }
-        if (a234 >= 0.0) != (a241 >= 0.0) || a234.abs() <= eps_zero_area || a241.abs() <= eps_zero_area {
-            return -f32::MAX;
-        }
-        let len = |a: [f32; 2], b: [f32; 2]| ((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1])).sqrt();
-        let (l12, l23, l34, l41, l13, l24) = (len(v1, v2), len(v2, v3), len(v3, v4), len(v4, v1), len(v1, v3), len(v2, v4));
-        let fac24 = (a234.abs() / (l23 + l34 + l24)) + (a241.abs() / (l41 + l12 + l24));
-        let fac13 = (a123.abs() / (l12 + l23 + l13)) + (a134.abs() / (l34 + l41 + l13));
-        fac24 - fac13
-    }
-
     /// `bm_decim_triangulate_begin`; true when any quad was cut.
     fn triangulate_begin(&mut self) -> Result<bool, String> {
         let original = self.fl.len();
@@ -384,18 +348,7 @@ impl Bm {
             let l0 = self.fl[f];
             let (l1, l2, l3) = (self.lnext[l0], self.lnext[self.lnext[l0]], self.lprev[l0]);
             let (mut l_v1, mut l_v2) = (l1, l2);
-            let p = |l: usize| self.co[self.lv[l]];
-            let (a, b, c, d) = (p(l_v1), p(l_v2), p(l3), p(l0));
-            let dd = |x: F3, y: F3| sub(x, y);
-            let flip_a = dot(cross(dd(a, b), dd(b, c)), cross(dd(c, d), dd(d, a))) < 0.0;
-            let flip_b = dot(cross(dd(b, c), dd(c, d)), cross(dd(d, a), dd(a, b))) < 0.0;
-            let split_24 = if flip_a {
-                true
-            } else if flip_b {
-                false
-            } else {
-                self.rotate_beauty([self.lv[l_v1], self.lv[l_v2], self.lv[l3], self.lv[l0]]) > 0.0
-            };
+            let split_24 = quad_split_02([l0, l1, l2, l3].map(|l| self.co[self.lv[l]]));
             if split_24 {
                 l_v1 = l0;
             } else {
@@ -678,6 +631,11 @@ impl Decimator {
         for p in &pairs {
             self.bm.esel[p[1]] |= self.bm.esel[p[0]];
         }
+        if !self.bm.sharp.is_empty() {
+            for p in &pairs {
+                self.bm.sharp[p[1]] &= self.bm.sharp[p[0]];
+            }
+        }
         for p in &pairs {
             while let Some(&l) = self.bm.radial[p[0]].first() {
                 self.bm.radial_remove(l);
@@ -827,7 +785,7 @@ pub fn decimate_collapse(mesh: &IndexedMesh, ratio: f64) -> Result<Sourced, Stri
     }
     let is_uv = |a: &super::Attribute| a.domain == "CORNER" && a.data_type == "FLOAT2" && !a.name.starts_with('.');
     for a in &mesh.attributes {
-        let flaglike = matches!(a.name.as_str(), "sharp_edge" | "uv_seam") || a.name.starts_with(".hide");
+        let flaglike = a.name == "uv_seam" || a.name.starts_with(".hide");
         if flaglike || (a.domain == "CORNER" && !is_uv(a) && !a.name.starts_with(".uv_select")) {
             return Err(format!("unsupported: decimate_collapse: attribute {}", a.name));
         }
@@ -897,8 +855,10 @@ pub fn decimate_collapse(mesh: &IndexedMesh, ratio: f64) -> Result<Sourced, Stri
         vsel.push(bm.vsel[v]);
     }
     let mut esel = Vec::new();
+    let mut sharp = Vec::new();
     for e in (0..bm.ends.len()).filter(|&e| bm.ealive[e]) {
         out.edge(vmap[bm.ends[e][0]], vmap[bm.ends[e][1]], &bm.erow[e]);
+        sharp.extend(bm.sharp.get(e));
         esel.push(bm.esel[e]);
     }
     let mut fsel = Vec::new();
@@ -908,5 +868,66 @@ pub fn decimate_collapse(mesh: &IndexedMesh, ratio: f64) -> Result<Sourced, Stri
         fsel.push(bm.fsel[f]);
     }
     out.select = [Some(vsel), Some(esel), Some(fsel)];
+    if !sharp.is_empty() {
+        out.replaced.push(Attribute::flags("sharp_edge", "EDGE", sharp));
+    }
     Ok(out)
 }
+
+/// `BLI_polyfill_edge_calc_rotate_beauty__area` through `BM_verts_calc_rotate_beauty`.
+pub(super) fn rotate_beauty(co: [F3; 4]) -> f32 {
+    let [v1, v2, v3, v4] = co;
+    let cross_tri = |a: F3, b: F3, c: F3| cross(sub(a, b), sub(b, c));
+    let (no_a, no_b) = (cross_tri(v2, v3, v4), cross_tri(v2, v4, v1));
+    let no = [no_a[0] + no_b[0], no_a[1] + no_b[1], no_a[2] + no_b[2]];
+    let d = dot(no, no);
+    let (no, no_scale) = if d > 1.0e-35 {
+        let s = d.sqrt();
+        (no.map(|x| x * (1.0 / s)), s)
+    } else {
+        return f32::MAX;
+    };
+    let f = no[0] * no[0] + no[1] * no[1];
+    let (b0, b1) = if f > f32::EPSILON {
+        let d = 1.0 / f.sqrt();
+        let b0 = [no[1] * d, -no[0] * d, 0.0];
+        (b0, [-no[2] * b0[1], no[2] * b0[0], no[0] * b0[1] - no[1] * b0[0]])
+    } else {
+        ([if no[2] < 0.0 { -1.0 } else { 1.0 }, 0.0, 0.0], [0.0, 1.0, 0.0])
+    };
+    let flat = |p: F3| [b0[0] * p[0] + b0[1] * p[1] + b0[2] * p[2], b1[0] * p[0] + b1[1] * p[1] + b1[2] * p[2]];
+    let [v1, v2, v3, v4] = [v1, v2, v3, v4].map(flat);
+    let cross2 = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| (a[0] - b[0]) * (b[1] - c[1]) + (a[1] - b[1]) * (c[0] - b[0]);
+    let sign = |a: f32| (a > 1e-5) as i32 - (a < -1e-5) as i32;
+    if sign(cross2(v2, v3, v4) / no_scale) + sign(cross2(v2, v4, v1) / no_scale) == 0 {
+        return f32::MAX;
+    }
+    let eps_zero_area = 1e-12f32;
+    let (a234, a241, a123, a134) = (cross2(v2, v3, v4), cross2(v2, v4, v1), cross2(v1, v2, v3), cross2(v1, v3, v4));
+    if (a123 >= 0.0) != (a134 >= 0.0) || a123.abs() <= eps_zero_area || a134.abs() <= eps_zero_area {
+        return f32::MAX;
+    }
+    if (a234 >= 0.0) != (a241 >= 0.0) || a234.abs() <= eps_zero_area || a241.abs() <= eps_zero_area {
+        return -f32::MAX;
+    }
+    let len = |a: [f32; 2], b: [f32; 2]| ((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1])).sqrt();
+    let (l12, l23, l34, l41, l13, l24) = (len(v1, v2), len(v2, v3), len(v3, v4), len(v4, v1), len(v1, v3), len(v2, v4));
+    let fac24 = (a234.abs() / (l23 + l34 + l24)) + (a241.abs() / (l41 + l12 + l24));
+    let fac13 = (a123.abs() / (l12 + l23 + l13)) + (a134.abs() / (l34 + l41 + l13));
+    fac24 - fac13
+}
+
+/// `BM_face_triangulate`'s beauty choice for a quad with corners `c` in order: whether it splits along the diagonal
+/// from its first corner to its third (a concave quad splits at its reflex corner).
+pub(super) fn quad_split_02(c: [F3; 4]) -> bool {
+    let [c0, c1, c2, c3] = c;
+    let d = |x: F3, y: F3| sub(x, y);
+    if dot(cross(d(c1, c2), d(c2, c3)), cross(d(c3, c0), d(c0, c1))) < 0.0 {
+        true
+    } else if dot(cross(d(c2, c3), d(c3, c0)), cross(d(c0, c1), d(c1, c2))) < 0.0 {
+        false
+    } else {
+        rotate_beauty([c1, c2, c3, c0]) > 0.0
+    }
+}
+

@@ -726,3 +726,84 @@ pub fn edge_face_add(mesh: &IndexedMesh, selected: &[bool]) -> Result<Sourced, S
     out.carry_and_select_faces(mesh, &added);
     Ok(out)
 }
+
+/// `mesh.fill_holes` (`holes_fill`): every loop of boundary edges (an edge of one face) of at most `sides` edges (`0`: any
+/// number) gets one n-gon, wound against the faces on the loop, starting at the loop's lowest vertex; loops go in order of
+/// their lowest vertex, each copying the face on its first edge. The new faces are selected.
+/// A boundary vertex shared by two loops, or a loop that is open, fills as an edge net (`wirefill`).
+pub fn fill_holes(mesh: &IndexedMesh, sides: usize) -> Result<Sourced, String> {
+    let mut out = holes_fill(mesh, None, sides)?;
+    let first = mesh.face_sizes.len();
+    let added: Vec<bool> = (0..out.mesh.face_sizes.len()).map(|f| f >= first).collect();
+    out.carry_and_select_faces(mesh, &added);
+    Ok(out)
+}
+
+/// `bmesh.ops.holes_fill(edges=..., sides=sides)`: [`fill_holes`] over the boundary edges flagged in `edges` only (all
+/// of them for `None`); a loop with an unflagged edge is not a hole of that selection and its flagged edges fill as an edge net (`wirefill`).
+pub fn holes_fill(mesh: &IndexedMesh, edges: Option<&[bool]>, sides: usize) -> Result<Sourced, String> {
+    mesh.validate()?;
+    if edges.is_some_and(|e| e.len() != mesh.edges.len()) {
+        return Err("holes_fill: one flag per edge".into());
+    }
+    let mut uses = vec![0usize; mesh.edges.len()];
+    mesh.corner_edges.iter().for_each(|&e| uses[e] += 1);
+    let mut next: HashMap<usize, usize> = HashMap::new();
+    let mut face_of: HashMap<usize, (usize, usize)> = HashMap::new();
+    let mut net = false;
+    for (f, range) in mesh.faces().into_iter().enumerate() {
+        for c in range.clone() {
+            let (u, v) = (mesh.corner_verts[c], mesh.corner_verts[if c + 1 == range.end { range.start } else { c + 1 }]);
+            if uses[mesh.corner_edges[c]] == 1 && edges.is_none_or(|e| e[mesh.corner_edges[c]]) {
+                net |= next.insert(v, u).is_some();
+                face_of.insert(v, (f, if c + 1 == range.end { range.start } else { c + 1 }));
+            }
+        }
+    }
+    let mut loops: Vec<Vec<usize>> = Vec::new();
+    if !net {
+        let mut starts: Vec<usize> = next.keys().copied().collect();
+        starts.sort_unstable();
+        let mut seen = std::collections::HashSet::new();
+        'loops: for start in starts {
+            if seen.contains(&start) {
+                continue;
+            }
+            let mut ring = vec![start];
+            seen.insert(start);
+            let mut at = next[&start];
+            while at != start {
+                let Some(&following) = next.get(&at).filter(|_| seen.insert(at)) else {
+                    net = true;
+                    break 'loops;
+                };
+                ring.push(at);
+                at = following;
+            }
+            if sides == 0 || ring.len() <= sides {
+                loops.push(ring);
+            }
+        }
+    }
+    let wire = (0..mesh.edges.len()).any(|e| uses[e] == 0 && edges.is_none_or(|flags| flags[e]));
+    if net || wire {
+        // Wire edges, edges shared by two loops and loops with an unflagged edge: `BM_mesh_edgenet` over the flagged
+        // edges of at most one face, which holes_fill runs on them.
+        let tag: Vec<bool> = (0..mesh.edges.len()).map(|e| uses[e] <= 1 && edges.is_none_or(|flags| flags[e])).collect();
+        let rings: Vec<Vec<usize>> = mesh.faces().into_iter().map(|r| mesh.corner_verts[r].to_vec()).collect();
+        let mut out = Sourced::identity(mesh);
+        for ring in super::wirefill::wire_faces(&mesh.positions, &mesh.edges, &tag, &rings)?.iter().filter(|ring| sides == 0 || ring.len() <= sides) {
+            out.face(&[], &ring.iter().map(|&v| (v, Row::new())).collect::<Vec<_>>());
+        }
+        let added: Vec<bool> = (0..out.mesh.face_sizes.len()).map(|f| f >= mesh.face_sizes.len()).collect();
+        out.carry_and_select_faces(mesh, &added);
+        return Ok(out);
+    }
+    let mut out = Sourced::identity(mesh);
+    for ring in &loops {
+        // The face on the loop's first edge is the example the new face copies its attributes from, each corner
+        // the corner at its vertex of the face across the edge it starts (`BM_face_copy_shared`).
+        out.face(&[(face_of[&ring[0]].0, 1.0)], &ring.iter().map(|&v| (v, smallvec::smallvec![(face_of[&v].1, 1.0)])).collect::<Vec<_>>());
+    }
+    Ok(out)
+}

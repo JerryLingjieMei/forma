@@ -241,13 +241,36 @@ pub fn rotate(mesh: &IndexedMesh, selected: &[bool], axis: usize, angle: f64) ->
     Ok(out)
 }
 
-/// `transform.translate` over the `selected` vertices: each takes `offset` added in float32.
-pub fn translate(mesh: &IndexedMesh, selected: &[bool], offset: [f64; 3]) -> Result<Sourced, String> {
+/// `transform.translate` over the `selected` vertices: each takes `offset` added in float32. With proportional editing,
+/// `soft` (its falloff and size, `calculatePropRatio`), a vertex not selected whose nearest selected one is `d < size`
+/// away moves by the falloff of `(size - d) / size` of it; connected and projected falloff and `RANDOM` are refused.
+pub fn translate(mesh: &IndexedMesh, selected: &[bool], offset: [f64; 3], soft: Option<(&str, f64)>) -> Result<Sourced, String> {
     mesh.validate()?;
     check(selected, mesh.positions.len(), "translate")?;
+    let curve: fn(f32) -> f32 = match soft.map_or("CONSTANT", |(falloff, _)| falloff) {
+        "SMOOTH" => |d| 3.0 * d * d - 2.0 * d * d * d,
+        "SPHERE" => |d| (2.0 * d - d * d).sqrt(),
+        "ROOT" => f32::sqrt,
+        "SHARP" => |d| d * d,
+        "LINEAR" => |d| d,
+        "INVERSE_SQUARE" => |d| d * (2.0 - d),
+        "CONSTANT" => |_| 1.0,
+        falloff => return Err(format!("unsupported: proportional falloff {falloff}")),
+    };
+    let at = |v: usize| mesh.positions[v].map(|x| x as f32);
+    let centres: Vec<[f32; 3]> = (0..selected.len()).filter(|&v| selected[v] && soft.is_some()).map(at).collect();
     let mut out = Sourced::identity(mesh);
-    for (p, _) in out.mesh.positions.iter_mut().zip(selected).filter(|(_, &on)| on) {
-        *p = std::array::from_fn(|k| (p[k] as f32 + offset[k] as f32) as f64);
+    for (v, p) in out.mesh.positions.iter_mut().enumerate() {
+        let factor = match soft {
+            _ if selected[v] => 1.0,
+            None => continue,
+            Some((_, size)) => {
+                let (q, size) = (at(v), size as f32);
+                let nearest = centres.iter().map(|c| (0..3).map(|k| (q[k] - c[k]) * (q[k] - c[k])).sum::<f32>()).fold(f32::INFINITY, f32::min).sqrt();
+                if nearest > size { 0.0 } else { curve((size - nearest) / size) }
+            }
+        };
+        *p = std::array::from_fn(|k| (p[k] as f32 + offset[k] as f32 * factor) as f64);
     }
     Ok(out)
 }

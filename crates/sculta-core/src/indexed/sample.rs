@@ -11,6 +11,8 @@ pub struct Nearest {
     pub faces: Vec<usize>,
     pub weights: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
+    /// The corners (indices into `corner_verts`) of that corner triangle, the ones `weights` mix.
+    pub corners: Vec<[usize; 3]>,
 }
 
 /// The nearest surface point of the faces (`face_sizes` over `corner_verts` into `positions`) to
@@ -21,6 +23,7 @@ pub fn nearest_surface(positions: &[[f64; 3]], face_sizes: &[usize], corner_vert
     let mut owners = Vec::new();
     let mut normals = Vec::new();
     let mut tris: Vec<[F3; 3]> = Vec::new();
+    let mut tri_corners: Vec<[usize; 3]> = Vec::new();
     let mut start = 0;
     for (f, &size) in face_sizes.iter().enumerate() {
         let ring: Vec<F3> = corner_verts[start..start + size].iter().map(|&v| positions[v]).collect();
@@ -28,6 +31,7 @@ pub fn nearest_surface(positions: &[[f64; 3]], face_sizes: &[usize], corner_vert
         for tri in corner_triangles(&ring) {
             owners.push(f);
             tris.push(tri.map(|k| ring[k]));
+            tri_corners.push(tri.map(|k| start + k));
         }
         start += size;
     }
@@ -50,6 +54,7 @@ pub fn nearest_surface(positions: &[[f64; 3]], face_sizes: &[usize], corner_vert
         positions: answers.iter().map(|&(_, point)| point.map(f64::from)).collect(),
         faces: answers.iter().map(|&(t, _)| owners[t]).collect(),
         normals: answers.iter().zip(&weights).map(|(&(t, _), w)| normals[owners[t]].map(|n| (n * w[0] + n * w[1]) + n * w[2])).collect(),
+        corners: answers.iter().map(|&(t, _)| tri_corners[t]).collect(),
         weights,
     })
 }
@@ -232,6 +237,50 @@ impl Kdop {
         }
         (best.0, best.2)
     }
+
+    /// `BLI_bvhtree_ray_cast`: the nearest triangle `hit` (its distance) meets along the unit `d` from
+    /// `o` within `limit`, children visited near side first as `dfs_raycast` does; a triangle is taken
+    /// only when strictly nearer than the best so far.
+    pub(super) fn ray(&self, o: F3, d: F3, limit: f32, hit: &dyn Fn(usize) -> Option<f32>) -> Option<(f32, usize)> {
+        let reaches = |node: &Node, best: f32| {
+            let (mut near, mut far) = (0.0f32, best);
+            for a in 0..3 {
+                let (lo, hi) = (node.bv[2 * a], node.bv[2 * a + 1]);
+                if d[a] == 0.0 {
+                    if o[a] < lo || o[a] > hi {
+                        return false;
+                    }
+                    continue;
+                }
+                let (t0, t1) = ((lo - o[a]) / d[a], (hi - o[a]) / d[a]);
+                near = near.max(t0.min(t1));
+                far = far.min(t0.max(t1));
+            }
+            near <= far
+        };
+        fn visit(tree: &Kdop, o: F3, d: F3, node: usize, best: &mut Option<(f32, usize)>, limit: f32, reaches: &dyn Fn(&Node, f32) -> bool, hit: &dyn Fn(usize) -> Option<f32>) {
+            let n = &tree.nodes[node];
+            if n.count == 0 {
+                if let Some(t) = hit(n.index) {
+                    if t < best.map_or(limit, |b| b.0) {
+                        *best = Some((t, n.index));
+                    }
+                }
+                return;
+            }
+            for k in 0..n.count {
+                let child = n.children[if d[n.main_axis] > 0.0 { k } else { n.count - 1 - k }];
+                if reaches(&tree.nodes[child], best.map_or(limit, |b| b.0)) {
+                    visit(tree, o, d, child, best, limit, reaches, hit);
+                }
+            }
+        }
+        let mut best = None;
+        if reaches(&self.nodes[self.root], limit) {
+            visit(self, o, d, self.root, &mut best, limit, &reaches, hit);
+        }
+        best
+    }
 }
 
 /// `partition_nth_element`: the introselect `BLI_kdopbvh` balances with, on `key`.
@@ -348,6 +397,18 @@ pub(super) fn newell(ring: &[F3]) -> F3 {
     }
     let length_sq = dot(normal, normal);
     if length_sq > 1.0e-35 { normal.map(|x| x * (1.0 / length_sq.sqrt())) } else { [0.0; 3] }
+}
+
+/// `mesh.loop_triangles`: the corner indices of each triangle Blender tessellates the faces into, face by face.
+pub fn loop_triangles(positions: &[[f64; 3]], face_sizes: &[usize], corner_verts: &[usize]) -> Vec<[usize; 3]> {
+    let mut start = 0;
+    let mut out = Vec::new();
+    for &size in face_sizes {
+        let ring: Vec<F3> = corner_verts[start..start + size].iter().map(|&v| positions[v].map(|x| x as f32)).collect();
+        out.extend(corner_triangles(&ring).into_iter().map(|tri| tri.map(|k| start + k)));
+        start += size;
+    }
+    out
 }
 
 /// The triangles of one face's `ring` as Blender's mesh corner triangles make them

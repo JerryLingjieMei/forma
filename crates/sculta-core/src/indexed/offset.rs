@@ -23,15 +23,15 @@ fn boundary_corners(mesh: &IndexedMesh, region: impl Fn(usize) -> bool) -> Vec<(
         .collect()
 }
 
-/// Quads `a, b, top[b], top[a]` along the boundary corners `a -> b` (reversed when `reversed`). A
-/// quad's data comes from `example(f, ca, cb)`: the face and the corners at `a` and `b` it copies.
-fn sides(out: &mut Sourced, mesh: &IndexedMesh, boundary: &[(usize, usize)], top: &[usize], reversed: bool, example: impl Fn(usize, usize, usize) -> (usize, usize, usize)) {
+/// Quads `base(f, a), base(f, b), top(f, b), top(f, a)` along the boundary corners `a -> b` of face `f` (reversed when
+/// `reversed`). A quad's data comes from `example(f, ca, cb)`: the face and the corners at `a` and `b` it copies.
+fn sides(out: &mut Sourced, mesh: &IndexedMesh, boundary: &[(usize, usize)], base: &dyn Fn(usize, usize) -> usize, top: &dyn Fn(usize, usize) -> usize, reversed: bool, example: impl Fn(usize, usize, usize) -> (usize, usize, usize)) {
     let ranges = mesh.faces();
     for &(f, ca) in boundary {
         let cb = next_corner(&ranges[f], ca);
         let (a, b) = (mesh.corner_verts[ca], mesh.corner_verts[cb]);
         let (face, at_a, at_b) = example(f, ca, cb);
-        let mut quad = vec![(a, smallvec::smallvec![(at_a, 1.0)]), (b, smallvec::smallvec![(at_b, 1.0)]), (top[b], smallvec::smallvec![(at_b, 1.0)]), (top[a], smallvec::smallvec![(at_a, 1.0)])];
+        let mut quad = vec![(base(f, a), smallvec::smallvec![(at_a, 1.0)]), (base(f, b), smallvec::smallvec![(at_b, 1.0)]), (top(f, b), smallvec::smallvec![(at_b, 1.0)]), (top(f, a), smallvec::smallvec![(at_a, 1.0)])];
         if reversed {
             quad.reverse();
         }
@@ -54,11 +54,108 @@ fn other_face_corners(mesh: &IndexedMesh, ranges: &[std::ops::Range<usize>], fac
 /// Blender's Solidify modifier: the surface moved `thickness * (offset + 1) / 2` along its vertex
 /// normals, a reversed copy `thickness` behind it (only its rim when `rim_only`), and rim quads
 /// joining them along boundary edges when `use_rim`. Simple mode moves along vertex normals
-/// (`simple_offsets`); with `nonmanifold` (its merge threshold) the Complex mode's Fixed thickness
-/// moves each side along its mean face normal (`fixed_offsets`) and gives each rim edge the data of
-/// the input edge Blender copies (`rim_source`).
-pub fn solidify(mesh: &IndexedMesh, thickness: f64, offset: f64, use_rim: bool, rim_only: bool, clamp: f64, angle_clamp: bool, nonmanifold: Option<f64>) -> Result<Sourced, String> {
+/// (`simple_offsets`); with `nonmanifold` (`(merge threshold, constraints)`) the Complex mode moves
+/// each side by its Fixed thickness (the mean face normal) or its Constraints solve
+/// (`nonmanifold_offsets`) and gives each rim edge the data of the input edge Blender copies
+/// (`rim_source`). Complex mode drops loose vertices and edges, leaves a mesh without faces as it is,
+/// welds the edges under its threshold (`weld_short_edges`), and gives a vertex that joins several fans of faces one
+/// vertex per edge group, as Blender does.
+pub fn solidify(mesh: &IndexedMesh, thickness: f64, offset: f64, use_rim: bool, rim_only: bool, clamp: f64, angle_clamp: bool, nonmanifold: Option<(f64, bool)>) -> Result<Sourced, String> {
     mesh.validate()?;
+    if nonmanifold.is_some() && mesh.face_sizes.is_empty() {
+        return Ok(Sourced::identity(mesh));
+    }
+    if let Some((merge, constraints)) = nonmanifold {
+        let (mut verts, mut edges) = (vec![false; mesh.positions.len()], vec![false; mesh.edges.len()]);
+        for (&v, &e) in mesh.corner_verts.iter().zip(&mesh.corner_edges) {
+            (verts[v], edges[e]) = (true, true);
+        }
+        let kept = if verts.contains(&false) || edges.contains(&false) {
+            Sourced::identity(mesh).retain(&verts, &edges, &vec![true; mesh.face_sizes.len()])
+        } else {
+            Sourced::identity(mesh)
+        };
+        let normals = true_normals(&kept.mesh);
+        let welded = match weld_short_edges(&kept.mesh, merge as f32) {
+            Some(welded) => welded.over(&kept),
+            None => kept,
+        };
+        return Ok(solidify_faces(&welded.mesh, thickness, offset, use_rim, rim_only, clamp, angle_clamp, Some((merge as f32, constraints, normals)))?.over(&welded));
+    }
+    solidify_faces(mesh, thickness, offset, use_rim, rim_only, clamp, angle_clamp, None)
+}
+
+/// Every face's normal as a Blender mesh stores it (`normals_calc_faces`, float32): +Z for a face without area.
+fn true_normals(mesh: &IndexedMesh) -> Vec<F3> {
+    mesh.faces()
+        .into_iter()
+        .map(|range| match newell(&mesh.corner_verts[range].iter().map(|&v| mesh.positions[v].map(|x| x as f32)).collect::<Vec<_>>()) {
+            [0.0, 0.0, 0.0] => [0.0, 0.0, 1.0],
+            normal => normal,
+        })
+        .collect()
+}
+
+/// Complex mode's first step: each edge no longer than `merge`, by index, welds its ends into the lower vertex, at
+/// the mean of all the vertices welded there, unless a face around them would touch itself or keep fewer than two
+/// other vertices. No face is lost, so face indices stay. `None` when no edge is that short.
+fn weld_short_edges(mesh: &IndexedMesh, merge: f32) -> Option<Sourced> {
+    let mut at: Vec<F3> = mesh.positions.iter().map(|p| p.map(|x| x as f32)).collect();
+    let short = |at: &[F3], a: usize, b: usize| {
+        let d = sub(at[b], at[a]);
+        (dot(d, d) <= merge * merge).then_some(d)
+    };
+    mesh.edges.iter().find(|&&[a, b]| short(&at, a, b).is_some())?;
+    let ranges = mesh.faces();
+    let mut faces_at: Vec<Vec<usize>> = vec![Vec::new(); at.len()];
+    for (f, range) in ranges.iter().enumerate() {
+        range.clone().for_each(|c| faces_at[mesh.corner_verts[c]].push(f));
+    }
+    let mut root: Vec<usize> = (0..at.len()).collect();
+    let mut members: Vec<Vec<usize>> = (0..at.len()).map(|v| vec![v]).collect();
+    for &[a, b] in &mesh.edges {
+        let (low, high) = (root[a].min(root[b]), root[a].max(root[b]));
+        let Some(d) = short(&at, low, high).filter(|_| low != high) else { continue };
+        let keeps_its_shape = |f: usize| {
+            let ring: Vec<usize> = ranges[f].clone().map(|c| root[mesh.corner_verts[c]]).collect();
+            let welds = |v: usize| v == low || v == high;
+            let changes = (0..ring.len()).filter(|&k| welds(ring[k]) != welds(ring[(k + 1) % ring.len()])).count();
+            let mut others = ring.iter().filter(|&&v| !welds(v));
+            let first = others.next();
+            changes == 0 || (changes == 2 && others.any(|v| Some(v) != first))
+        };
+        if !members[low].iter().chain(&members[high]).all(|&v| faces_at[v].iter().all(|&f| keeps_its_shape(f))) {
+            continue;
+        }
+        let share = members[high].len() as f32 / (members[low].len() + members[high].len()) as f32;
+        at[low] = [0, 1, 2].map(|k| at[low][k] + d[k] * share);
+        let moved = std::mem::take(&mut members[high]);
+        moved.iter().for_each(|&v| root[v] = low);
+        members[low].extend(moved);
+    }
+    let mut out = Sourced::default();
+    let mut vertex = vec![NONE; at.len()];
+    for v in (0..at.len()).filter(|&v| root[v] == v) {
+        vertex[v] = out.vertex(Vec3::from_array(at[v].map(|x| x as f64)), &[(v, 1.0)]);
+    }
+    for (e, &[a, b]) in mesh.edges.iter().enumerate().filter(|&(_, &[a, b])| root[a] != root[b]) {
+        out.edge(vertex[root[a]], vertex[root[b]], &[(e, 1.0)]);
+    }
+    for (f, range) in ranges.iter().enumerate() {
+        // Blender keeps the corner where the first edge left starts, then the one after every other edge left.
+        let place = |c: usize| root[mesh.corner_verts[c]];
+        let left: Vec<usize> = range.clone().filter(|&c| place(c) != place(next_corner(range, c))).collect();
+        let corners: Vec<(usize, Row)> = std::iter::once(left[0])
+            .chain(left[..left.len() - 1].iter().map(|&c| c + 1))
+            .map(|c| (vertex[place(c)], smallvec::smallvec![(c, 1.0)]))
+            .collect();
+        out.face(&[(f, 1.0)], &corners);
+    }
+    Some(out)
+}
+
+/// [`solidify`] of a mesh whose every vertex and edge Complex mode keeps: it drops those no face uses.
+fn solidify_faces(mesh: &IndexedMesh, thickness: f64, offset: f64, use_rim: bool, rim_only: bool, clamp: f64, angle_clamp: bool, nonmanifold: Option<(f32, bool, Vec<F3>)>) -> Result<Sourced, String> {
     if !(thickness > 0.0) || !(-1.0..=1.0).contains(&offset) {
         return Err(format!("unsupported: solidify needs thickness > 0 and offset in [-1, 1], got {thickness} and {offset}"));
     }
@@ -74,42 +171,70 @@ pub fn solidify(mesh: &IndexedMesh, thickness: f64, offset: f64, use_rim: bool, 
     for &(_, c) in &boundary {
         on_boundary[mesh.corner_edges[c]] = true;
     }
-    let (front, back) = match nonmanifold {
-        None => simple_offsets(mesh, thickness, offset, clamp, angle_clamp),
-        Some(merge) => fixed_offsets(mesh, &users, thickness, offset, clamp, angle_clamp, merge)?,
+    let complex = nonmanifold.is_some();
+    let (front, back, split) = match nonmanifold {
+        None => {
+            let (front, back) = simple_offsets(mesh, thickness, offset, clamp, angle_clamp);
+            (front, back, HashMap::new())
+        }
+        Some((merge, constraints, normals)) => nonmanifold_offsets(mesh, &users, normals, merge, thickness, offset, clamp, angle_clamp, constraints)?,
     };
     let moved = |v: usize, by: F3| Vec3::from_array([0, 1, 2].map(|k| (mesh.positions[v][k] as f32 + by[k]) as f64));
     let mut out = Sourced::default();
     for v in 0..mesh.positions.len() {
-        out.vertex(moved(v, front[v]), &[(v, 1.0)]);
+        out.vertex(moved(v, split.get(&v).map_or(front[v], |groups| groups[0].1)), &[(v, 1.0)]);
     }
-    for (e, &[a, b]) in mesh.edges.iter().enumerate() {
-        out.edge(a, b, &[(e, 1.0)]);
+    // A vertex split into groups: Blender gives each its own vertex, which a face side takes by its group.
+    let mut slot: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut split_vertices: Vec<usize> = split.keys().copied().collect();
+    split_vertices.sort_unstable();
+    for &v in &split_vertices {
+        for (k, (sides, dir)) in split[&v].iter().enumerate() {
+            let at = if k == 0 { v } else { out.vertex(moved(v, *dir), &[(v, 1.0)]) };
+            for &s in sides.iter() {
+                slot.insert((v, s), at);
+            }
+        }
     }
     let mut copy = vec![usize::MAX; mesh.positions.len()];
+    let ranges = mesh.faces();
+    let mut face_of = vec![0; mesh.corner_verts.len()];
+    for (f, range) in ranges.iter().enumerate() {
+        face_of[range.clone()].fill(f);
+    }
+    let split_of = |v: usize, side: usize| slot.get(&(v, side)).copied();
+    let front_at = |f: usize, v: usize| split_of(v, 2 * f).unwrap_or(v);
+    // An edge is one per face beside it whose group vertices differ at an end: Blender makes each from the old edge.
+    for (e, &[a, b]) in mesh.edges.iter().enumerate() {
+        if users[e].is_empty() {
+            out.edge(a, b, &[(e, 1.0)]);
+        }
+        for f in users[e].iter().map(|&c| face_of[c]) {
+            out.edge(front_at(f, a), front_at(f, b), &[(e, 1.0)]);
+        }
+    }
     for (e, &[a, b]) in mesh.edges.iter().enumerate().filter(|&(e, _)| !rim_only || on_boundary[e]) {
         for v in [a, b] {
-            if copy[v] == usize::MAX {
+            if copy[v] == usize::MAX && !split.contains_key(&v) {
                 copy[v] = out.vertex(moved(v, back[v]), &[(v, 1.0)]);
             }
         }
-        out.edge(copy[a], copy[b], &[(e, 1.0)]);
+        for f in users[e].iter().map(|&c| face_of[c]) {
+            let back_of = |v: usize| split_of(v, 2 * f + 1).unwrap_or(copy[v]);
+            out.edge(back_of(a), back_of(b), &[(e, 1.0)]);
+        }
     }
-    let ranges = mesh.faces();
+    let back_at = |f: usize, v: usize| split_of(v, 2 * f + 1).unwrap_or(copy[v]);
     for (f, range) in ranges.iter().enumerate() {
-        out.copy_face(mesh, f, range.clone(), |v| v);
+        out.copy_face(mesh, f, range.clone(), |v| front_at(f, v));
     }
     if !rim_only {
         for (f, range) in ranges.into_iter().enumerate() {
-            let corners: Vec<(usize, Row)> = range.rev().map(|c| (copy[mesh.corner_verts[c]], smallvec::smallvec![(c, 1.0)])).collect();
+            let corners: Vec<(usize, Row)> = range.rev().map(|c| (back_at(f, mesh.corner_verts[c]), smallvec::smallvec![(c, 1.0)])).collect();
             out.face(&[(f, 1.0)], &corners);
         }
     }
-    if nonmanifold.is_some() {
-        let mut face_of = vec![0; mesh.corner_verts.len()];
-        for (f, range) in mesh.faces().into_iter().enumerate() {
-            face_of[range].fill(f);
-        }
+    if complex {
         let mut vertex_edges: Vec<smallvec::SmallVec<[usize; 4]>> = vec![Default::default(); mesh.positions.len()];
         for (e, &[a, b]) in mesh.edges.iter().enumerate() {
             vertex_edges[a].push(e);
@@ -117,12 +242,12 @@ pub fn solidify(mesh: &IndexedMesh, thickness: f64, offset: f64, use_rim: bool, 
                 vertex_edges[b].push(e);
             }
         }
-        for &(_, c) in &boundary {
+        for &(f, c) in &boundary {
             let v = mesh.corner_verts[c];
-            out.edge(v, copy[v], &[(rim_source(mesh, &users, &face_of, &vertex_edges[v], v), 1.0)]);
+            out.edge(front_at(f, v), back_at(f, v), &[(rim_source(mesh, &users, &face_of, &vertex_edges[v], v), 1.0)]);
         }
     }
-    sides(&mut out, mesh, &boundary, &copy, true, |f, ca, cb| (f, ca, cb));
+    sides(&mut out, mesh, &boundary, &front_at, &back_at, true, |f, ca, cb| (f, ca, cb));
     Ok(out)
 }
 
@@ -186,7 +311,7 @@ fn simple_offsets(mesh: &IndexedMesh, thickness: f64, offset: f64, clamp: f64, a
     }
     if clamped && angle_clamp {
         let ranges = mesh.faces();
-        let face_no: Vec<F3> = ranges.iter().map(|r| newell(&r.clone().map(|c| at(mesh.corner_verts[c])).collect::<Vec<_>>())).collect();
+        let face_no = true_normals(mesh);
         let mut pairs: Vec<[Option<usize>; 2]> = vec![[None; 2]; mesh.edges.len()];
         let mut valid = vec![true; mesh.edges.len()];
         for (f, r) in ranges.iter().enumerate() {
@@ -231,13 +356,14 @@ fn simple_offsets(mesh: &IndexedMesh, thickness: f64, offset: f64, clamp: f64, a
     (moves(front, &front_cos), moves(back, &|v| (angles[v] * 0.5).cos()))
 }
 
-/// The Complex mode's Fixed thickness (`MOD_solidify_nonmanifold`, no boundary fix) where every
-/// vertex has one fan of faces: each side moves by the mean of its faces' normals times that side's
-/// offset (never closer than 1e-5), clamped per side by its shortest edge and, with `angle_clamp`,
-/// by the widest free angle around it on that side (`max(90 deg, ...)`, only past two edges). Edges
-/// shorter than `merge`, which the modifier merges first, and vertices with several fans are refused.
-fn fixed_offsets(mesh: &IndexedMesh, users: &[smallvec::SmallVec<[usize; 2]>], thickness: f64, offset: f64, clamp: f64, angle_clamp: bool, merge: f64) -> Result<(Vec<F3>, Vec<F3>), String> {
-    use std::f64::consts::{FRAC_PI_2, PI, TAU};
+/// The Complex mode's thickness (`MOD_solidify_nonmanifold`, no boundary fix) where every vertex
+/// has one fan of faces: each side moves by its fan's direction, never closer than 1e-5 to its
+/// offset, clamped per side by its shortest edge and, with `angle_clamp`, by the widest free angle
+/// around it on that side (`max(90 deg, ...)`, only past two edges). Fixed thickness takes the mean
+/// of the group's face normals times that side's offset; `constraints` solves for the point at each
+/// face's offset plane (`constrained_move`) over the faces of Blender's edge group. `normals` are the faces' before
+/// their short edges were welded; one that could not be counts as no length.
+fn nonmanifold_offsets(mesh: &IndexedMesh, users: &[smallvec::SmallVec<[usize; 2]>], normals32: Vec<F3>, merge: f32, thickness: f64, offset: f64, clamp: f64, angle_clamp: bool, constraints: bool) -> Result<Offsets, String> {
     let (thickness32, offset32, clamp32) = (thickness as f32, offset as f32, clamp as f32);
     let nonzero = |x: f32| if x < 0.0 { x.min(-1e-5) } else { x.max(1e-5) };
     let ofs_front = (offset32 + 1.0) * 0.5 * thickness32;
@@ -245,102 +371,357 @@ fn fixed_offsets(mesh: &IndexedMesh, users: &[smallvec::SmallVec<[usize; 2]>], t
     let nv = mesh.positions.len();
     let ranges = mesh.faces();
     let at = |v: usize| mesh.positions[v].map(|x| x as f32);
-    let normals: Vec<Vec3> = ranges.iter().map(|r| mesh.normal(r.clone())).collect();
-    let normals32: Vec<F3> = ranges.iter().map(|r| newell(&r.clone().map(|c| at(mesh.corner_verts[c])).collect::<Vec<_>>())).collect();
     let mut face_of = vec![0; mesh.corner_verts.len()];
-    let mut around: Vec<Vec<(usize, usize)>> = vec![Vec::new(); nv];
     for (f, range) in ranges.iter().enumerate() {
         face_of[range.clone()].fill(f);
-        for c in range.clone() {
-            around[mesh.corner_verts[c]].push((f, c));
-        }
     }
-    let (mut degree, mut open, mut shortest, mut lowest) = (vec![0usize; nv], vec![0usize; nv], vec![f32::MAX; nv], vec![usize::MAX; nv]);
-    let (mut front_angle, mut back_angle) = (vec![FRAC_PI_2; nv], vec![FRAC_PI_2; nv]);
+    let mut vertex_edges: Vec<smallvec::SmallVec<[usize; 4]>> = vec![Default::default(); nv];
+    let mut length = vec![0.0f32; mesh.edges.len()];
     for (e, &[a, b]) in mesh.edges.iter().enumerate() {
-        let length = (mesh.p(a) - mesh.p(b)).len();
-        if length < merge {
-            return Err(format!("unsupported: solidify non-manifold merges edge {e} ({length} long)"));
-        }
-        let gap = match users[e][..] {
-            [c, d] => {
-                let (f, g) = (face_of[c], face_of[d]);
-                // The modifier measures a polygon's normal with its part along the edge removed.
-                let direction = (mesh.p(b) - mesh.p(a)).normalized();
-                let across = |f: usize| if ranges[f].len() > 3 { (normals[f] - direction * normals[f].dot(direction)).normalized() } else { normals[f] };
-                let bend = across(f).dot(across(g)).clamp(-1.0, 1.0).acos();
-                let centre = ranges[g].clone().fold(Vec3::ZERO, |p, k| p + mesh.p(mesh.corner_verts[k])) / ranges[g].len() as f64;
-                Some(if (centre - mesh.p(a)).dot(normals[f]) < 0.0 { PI + bend } else { PI - bend })
-            }
-            _ => None,
-        };
         let d = sub(at(a), at(b));
-        let length32 = dot(d, d).sqrt();
+        length[e] = if dot(d, d) <= merge * merge { 0.0 } else { dot(d, d).sqrt() };
         for v in [a, b] {
-            degree[v] += 1;
-            lowest[v] = lowest[v].min(e);
-            shortest[v] = shortest[v].min(length32);
-            match gap {
-                Some(gap) => {
-                    front_angle[v] = front_angle[v].max(gap);
-                    back_angle[v] = back_angle[v].max(TAU - gap);
-                }
-                None => open[v] += 1,
-            }
-        }
-    }
-    if let Some(v) = (0..nv).find(|&v| around[v].is_empty() || open[v] > 2) {
-        return Err(format!("unsupported: solidify non-manifold vertex {v} is loose or joins several fans"));
-    }
-    // Blender sums a closed fan's face normals in fan order: the front side from the lower face of the
-    // vertex's lowest edge, away through that face's other edge, the back side from half a turn on;
-    // an open fan's in face order.
-    let (mut front_sum, mut back_sum, count) = (vec![[0.0f32; 3]; nv], vec![[0.0f32; 3]; nv], around.iter().map(Vec::len).collect::<Vec<_>>());
-    for v in 0..nv {
-        let mut fan: Vec<usize> = around[v].iter().map(|&(f, _)| f).collect();
-        if open[v] == 0 {
-            let start = users[lowest[v]].iter().map(|&c| face_of[c]).min().unwrap();
-            let (mut f, mut e) = (start, lowest[v]);
-            fan = vec![start];
-            loop {
-                let c = around[v].iter().find(|&&(g, _)| g == f).unwrap().1;
-                let range = &ranges[f];
-                let (leaving, entering) = (mesh.corner_edges[c], mesh.corner_edges[if c == range.start { range.end - 1 } else { c - 1 }]);
-                let other = if leaving == e { entering } else { leaving };
-                match users[other].iter().map(|&k| face_of[k]).find(|&g| g != f) {
-                    Some(g) if g != start => {
-                        fan.push(g);
-                        (f, e) = (g, other);
-                    }
-                    _ => break,
-                }
-            }
-        }
-        for &f in &fan {
-            front_sum[v] = [0, 1, 2].map(|k| front_sum[v][k] + normals32[f][k] * ofs_front);
-        }
-        if open[v] == 0 {
-            let half = fan.len() / 2;
-            fan.rotate_left(half);
-        }
-        for &f in &fan {
-            back_sum[v] = [0, 1, 2].map(|k| back_sum[v][k] + normals32[f][k] * -ofs_back);
+            vertex_edges[v].push(e);
         }
     }
     let limit = thickness32.abs() * clamp32;
-    let scale = |v: usize, angle: f64| -> f32 {
-        if clamp32 == 0.0 {
-            return 1.0;
+    let (mut front_dir, mut back_dir) = (vec![[0.0f32; 3]; nv], vec![[0.0f32; 3]; nv]);
+    let mut split: HashMap<usize, Vec<(Vec<usize>, F3)>> = HashMap::new();
+    // An edge's unit direction; one of no length lies across its neighbours: those at its end less those at its start.
+    let direction = |e: usize| {
+        let [a, b] = mesh.edges[e];
+        if length[e] > f32::EPSILON {
+            return sub(at(b), at(a)).map(|x| x * (1.0 / length[e]));
         }
-        if !angle_clamp {
-            return if shortest[v] < limit { shortest[v] / limit } else { 1.0 };
+        let reach = |v: usize| {
+            vertex_edges[v].iter().filter(|&&k| k != e).fold([0.0f32; 3], |sum, &k| {
+                let [p, q] = mesh.edges[k];
+                let d = sub(at(if p == v { q } else { p }), at(b));
+                [sum[0] + d[0], sum[1] + d[1], sum[2] + d[2]]
+            })
+        };
+        match unit32(sub(reach(b), reach(a))) {
+            [0.0, 0.0, 0.0] => [0.0, 0.0, 1.0],
+            across => across,
         }
-        let cos = (angle as f32 * 0.5).cos();
-        let most = shortest[v] * 0.5 / cos;
-        if degree[v] > 2 && cos > 0.0 && most < limit * 0.5 { most / limit * 2.0 } else { 1.0 }
     };
-    let moves = |sum: &[F3], angle: &[f64]| (0..nv).map(|v| sum[v].map(|x| x * (1.0 / count[v] as f32) * scale(v, angle[v]))).collect();
-    Ok((moves(&front_sum, &front_angle), moves(&back_sum, &back_angle)))
+    let edge_refs: Vec<Vec<NewEdge>> = (0..mesh.edges.len()).map(|e| new_edges(mesh, &users[e], &face_of, &normals32, direction(e), e)).collect();
+    for v in 0..nv {
+        let refs: Vec<NewEdge> = vertex_edges[v].iter().flat_map(|&e| edge_refs[e].iter().copied()).collect();
+        let groups = edge_groups(mesh, &refs, v)?;
+        let one_side = |edges: &[NewEdge]| edges.iter().all(|e| e.faces.iter().all(|&s| s == NONE || s & 1 == edges[0].faces[0] & 1));
+        let regular = groups.len() == 2 && groups[0].0[0].faces[0] & 1 != groups[1].0[0].faces[0] & 1 && groups.iter().all(|g| one_side(&g.0));
+        for (edges, closed) in groups {
+            let front = edges[0].faces[0] & 1 == 0;
+            // The face sides of the group in Blender's order: each even edge's two (or a trailing odd one's),
+            // without those the group's first edge already gave.
+            let mut sides: Vec<usize> = Vec::new();
+            let mut first: Option<NewEdge> = None;
+            for (k, edge) in edges.iter().enumerate() {
+                if k & 1 == 0 || (!closed && k + 1 == edges.len()) {
+                    sides.extend(edge.faces.into_iter().filter(|&s| s != NONE && first.is_none_or(|g| g.faces[0] != s && g.faces[1] != s)));
+                    if (closed && k == 0) || (!closed && k + 3 >= edges.len()) {
+                        first = Some(*edge);
+                    }
+                }
+            }
+            let dir = if constraints {
+                let plane = |&s: &usize| {
+                    let (sign, ofs) = if s & 1 == 1 { (-1.0, ofs_back) } else { (1.0, ofs_front) };
+                    let n = normals32[s / 2];
+                    [n[0] * sign, n[1] * sign, n[2] * sign, ofs]
+                };
+                constrained_move(sides.iter().map(plane).collect(), offset32, edges.len())?
+            } else {
+                // Fixed thickness: the front sides' mean move, plus the back sides' mean, halved when both exist.
+                let (mut front_sum, mut back_sum) = ([0.0f32; 3], [0.0f32; 3]);
+                let (mut front_count, mut back_count) = (0.0f32, 0.0f32);
+                for &s in &sides {
+                    let back = s & 1 == 1;
+                    let ofs = if back { -ofs_back } else { ofs_front };
+                    let sum = if back { &mut back_sum } else { &mut front_sum };
+                    *sum = [0, 1, 2].map(|k| sum[k] + normals32[s / 2][k] * (1.0 * ofs));
+                    if back { back_count += 1.0 } else { front_count += 1.0 }
+                }
+                let mut dir = front_sum;
+                if front_count > f32::EPSILON {
+                    dir = dir.map(|x| x * (1.0 / front_count));
+                }
+                if back_count > f32::EPSILON {
+                    let back = back_sum.map(|x| x * (1.0 / back_count));
+                    dir = [dir[0] + back[0], dir[1] + back[1], dir[2] + back[2]];
+                    if front_count > f32::EPSILON {
+                        dir = dir.map(|x| x * 0.5);
+                    }
+                }
+                dir
+            };
+            let angle = edges.iter().fold(std::f64::consts::FRAC_PI_2 as f32, |a, e| a.max(e.angle));
+            let shortest = edges.iter().map(|e| length[e.edge]).fold(f32::MAX, f32::min);
+            let scale = if clamp32 == 0.0 {
+                1.0
+            } else if !angle_clamp {
+                if shortest < limit { shortest / limit } else { 1.0 }
+            } else {
+                let cos = (angle * 0.5).cos();
+                let most = shortest * 0.5 / cos;
+                if edges.len() > 2 && cos > 0.0 && most < limit * 0.5 { most / limit * 2.0 } else { 1.0 }
+            };
+            let dir = dir.map(|x| x * scale);
+            if !regular {
+                let members = edges.iter().flat_map(|e| e.faces).filter(|&s| s != NONE).collect::<std::collections::BTreeSet<_>>();
+                split.entry(v).or_default().push((members.into_iter().collect(), dir));
+            } else if front {
+                front_dir[v] = dir
+            } else {
+                back_dir[v] = dir
+            }
+        }
+    }
+    Ok((front_dir, back_dir, split))
+}
+
+/// The front and back moves of every vertex, and, for a vertex whose face sides do not fall into one front and one
+/// back group (faces wound against each other), each of its groups' face sides with that group's move.
+type Offsets = (Vec<F3>, Vec<F3>, HashMap<usize, Vec<(Vec<usize>, F3)>>);
+
+const NONE: usize = usize::MAX;
+
+/// One new edge of Blender's solidify beside an input edge: the two face sides it joins (`2 * face`
+/// is the front copy of a face, `2 * face + 1` its back copy; `NONE`: a rim).
+#[derive(Clone, Copy)]
+struct NewEdge {
+    edge: usize,
+    faces: [usize; 2],
+    /// The angle the edge's two faces open at (zero for a rim edge).
+    angle: f32,
+}
+
+/// The new edges of input edge `e` in Blender's order: a rim edge gives its two sides; an edge of two
+/// faces gives them sorted by their angle about it (the second face first unless the angle is zero),
+/// each paired with the other face's opposite side. `direction` is the edge's.
+fn new_edges(mesh: &IndexedMesh, users: &[usize], face_of: &[usize], normals: &[F3], direction: F3, e: usize) -> Vec<NewEdge> {
+    let a = mesh.edges[e][0];
+    let side = |c: usize| 2 * face_of[c] + usize::from(mesh.corner_verts[c] == a);
+    let [c0, c1] = match users[..] {
+        [c] => {
+            let s = side(c);
+            return vec![NewEdge { edge: e, faces: [s, NONE], angle: 0.0 }, NewEdge { edge: e, faces: [s ^ 1, NONE], angle: 0.0 }];
+        }
+        [c0, c1] => [c0, c1],
+        _ => unreachable!("solidify_faces refuses an edge of three faces or none"),
+    };
+    let sides = [side(c0), side(c1)];
+    let mut reference = [0.0f32; 3];
+    let mut angles = [0.0f32; 2];
+    for (j, &s) in sides.iter().enumerate() {
+        let f = s / 2;
+        let mut n = if s & 1 == 1 { normals[f].map(|x| -x) } else { normals[f] };
+        let mut norm = 1.0;
+        if mesh.face_sizes[f] > 3 {
+            let along = dot(n, direction);
+            n = [0, 1, 2].map(|k| n[k] - direction[k] * along);
+            if along != 0.0 {
+                norm = dot(n, n).sqrt();
+                n = unit32(n);
+            }
+        }
+        if norm == 0.0 {
+            continue;
+        }
+        if j == 0 {
+            reference = n;
+        } else {
+            let angle = dot(n, reference).clamp(-1.0, 1.0).acos();
+            let angle = if dot(cross(n, reference), direction) >= 0.0 { (std::f64::consts::TAU - angle as f64) as f32 } else { angle };
+            angles[j] = -angle;
+        }
+    }
+    let order = if angles[1] < angles[0] { [1, 0] } else { [0, 1] };
+    (0..2)
+        .map(|j| {
+            let gap = angles[order[(j + 1) % 2]] - angles[order[j]];
+            NewEdge { edge: e, faces: [sides[order[j]], sides[order[(j + 1) % 2]] ^ 1], angle: if gap < 0.0 { (gap as f64 + std::f64::consts::TAU) as f32 } else { gap } }
+        })
+        .collect()
+}
+
+/// The edge groups around vertex `v` as Blender builds them (`MOD_solidify_nonmanifold`, the sorted
+/// creation): from the first unused new edge a group grows both ways through the new edges that
+/// share its end face side, each with whether the group stays closed (no rim edge); an open group
+/// is followed by the group that starts at the other side of its rim.
+fn edge_groups(mesh: &IndexedMesh, refs: &[NewEdge], v: usize) -> Result<Vec<(Vec<NewEdge>, bool)>, String> {
+    let mut left: Vec<Option<NewEdge>> = refs.iter().copied().map(Some).collect();
+    let mut groups: Vec<(Vec<NewEdge>, bool)> = vec![(Vec::new(), true)];
+    let (mut track, mut last_open) = ([NONE; 2], NONE);
+    let mut assigned = 0;
+    while assigned < refs.len() {
+        let group = groups.len() - 1;
+        let found = if groups[group].0.is_empty() {
+            let mut pick = left.iter().position(|r| r.is_some_and(|r| last_open == NONE || (r.faces[0] == last_open && r.faces[1] == NONE)));
+            if pick.is_none() && last_open != NONE {
+                last_open = NONE;
+                pick = left.iter().position(Option::is_some);
+            }
+            let k = pick.ok_or("unsupported: solidify non-manifold edge group without a start")?;
+            let r = left[k].unwrap();
+            if last_open == NONE && mesh.edges[r.edge][0] == v {
+                track = r.faces;
+                if r.faces[1] == NONE {
+                    last_open = r.faces[0] ^ 1;
+                }
+            } else {
+                track = [r.faces[1], r.faces[0]];
+            }
+            Some((k, false))
+        } else {
+            left.iter().enumerate().find_map(|(k, r)| {
+                let r = (*r)?;
+                let [f0, f1] = r.faces;
+                if f0 == track[1] {
+                    track[1] = f1;
+                    if f1 == NONE {
+                        groups[group].1 = false;
+                        last_open = f0 ^ 1;
+                    }
+                    Some((k, false))
+                } else if f0 == track[0] {
+                    track[0] = f1;
+                    if f1 == NONE {
+                        groups[group].1 = false;
+                    }
+                    Some((k, true))
+                } else if f1 != NONE && f1 == track[1] {
+                    track[1] = f0;
+                    Some((k, false))
+                } else if f1 != NONE && f1 == track[0] {
+                    track[0] = f0;
+                    Some((k, true))
+                } else {
+                    None
+                }
+            })
+        };
+        let Some((k, at_start)) = found else {
+            groups.push((Vec::new(), true));
+            track = [NONE; 2];
+            continue;
+        };
+        let r = left[k].take().unwrap();
+        let group = groups.len() - 1;
+        if at_start { groups[group].0.insert(0, r) } else { groups[group].0.push(r) }
+        if groups[group].0.last().unwrap().faces[1] != NONE {
+            last_open = NONE;
+        }
+        assigned += 1;
+    }
+    groups.retain(|g| !g.0.is_empty());
+    Ok(groups)
+}
+
+/// The point one edge group's planes (`[normal, offset]` of each face side) meet at, as the modifier's
+/// Constraints mode solves it in float32: the two most different planes first, then the third most
+/// different, nearly equal planes averaged away down to two; up to three planes meet exactly (the
+/// third only along the line the first two leave free), more by least squares.
+fn constrained_move(mut planes: Vec<[f32; 4]>, offset_fac: f32, edges_len: usize) -> Result<F3, String> {
+    let dot4 = |a: &[f32; 4], b: &[f32; 4]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    if planes.len() > 2 {
+        let (mut min_p, mut n0, mut n1) = (2.0f32, 0, 0);
+        for k in 0..planes.len() {
+            for m in k + 1..planes.len() {
+                let p = dot4(&planes[k], &planes[m]);
+                if p < min_p {
+                    (min_p, n0, n1) = (p, k, m);
+                }
+            }
+        }
+        if n1 != 0 {
+            planes.swap(n0, 0);
+            planes.swap(n1, 1);
+        } else {
+            planes.swap(n0, 1);
+        }
+        let (mut min_p, mut n1) = (1.0f32, 2);
+        for k in 2..planes.len() {
+            let p = dot4(&planes[0], &planes[k]).max(dot4(&planes[1], &planes[k]));
+            if p <= min_p {
+                (min_p, n1) = (p, k);
+            }
+        }
+        planes.swap(n1, 2);
+    }
+    while planes.len() > 2 {
+        let (mut best_p, mut best_diff, mut n0, mut n1) = (-1.0f32, 0.0f32, 0, 0);
+        for k in 0..planes.len() {
+            for m in k + 1..planes.len() {
+                let p = dot4(&planes[m], &planes[k]);
+                let diff = (planes[m][3] - planes[k][3]).abs();
+                if p > best_p + f32::EPSILON || (p >= best_p && diff < best_diff) {
+                    (best_p, best_diff, n0, n1) = (p, diff, k, m);
+                }
+            }
+        }
+        if best_p < 0.98 {
+            break;
+        }
+        let (b, o) = (planes[n0], planes[n1]);
+        let sum = unit32([b[0] + o[0], b[1] + o[1], b[2] + o[2]]);
+        planes[n0] = [sum[0], sum[1], sum[2], (b[3] + o[3]) * 0.5];
+        planes.remove(n1);
+    }
+    let size = planes.len();
+    let scaled = |p: &[f32; 4], f: f32| [p[0] * f, p[1] * f, p[2] * f];
+    Ok(if size > 3 {
+        let mut mat = [[0.0f32; 3]; 3];
+        for k in 0..3 {
+            for p in &planes {
+                mat[k] = [0, 1, 2].map(|j| mat[k][j] + p[j] * p[k]);
+            }
+            mat[k][k] += 5e-5;
+        }
+        let m = &mat;
+        let adjoint = [
+            [m[1][1] * m[2][2] - m[1][2] * m[2][1], -m[0][1] * m[2][2] + m[0][2] * m[2][1], m[0][1] * m[1][2] - m[0][2] * m[1][1]],
+            [-m[1][0] * m[2][2] + m[1][2] * m[2][0], m[0][0] * m[2][2] - m[0][2] * m[2][0], -m[0][0] * m[1][2] + m[0][2] * m[1][0]],
+            [m[1][0] * m[2][1] - m[1][1] * m[2][0], -m[0][0] * m[2][1] + m[0][1] * m[2][0], m[0][0] * m[1][1] - m[0][1] * m[1][0]],
+        ];
+        let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[1][0] * (m[0][1] * m[2][2] - m[0][2] * m[2][1]) + m[2][0] * (m[0][1] * m[1][2] - m[0][2] * m[1][1]);
+        let inverse = if det != 0.0 { adjoint.map(|row| row.map(|x| x * (1.0 / det))) } else { adjoint };
+        let mut nor = [0.0f32; 3];
+        for p in &planes {
+            nor = [0, 1, 2].map(|k| nor[k] + p[k] * p[3]);
+        }
+        [0, 1, 2].map(|r| inverse[0][r] * nor[0] + inverse[1][r] * nor[1] + inverse[2][r] * nor[2])
+    } else if size > 1 {
+        let stop_explosion = 0.999 - offset_fac.abs() * 0.05;
+        let q = dot4(&planes[0], &planes[1]);
+        let mut d = 1.0 - q * q;
+        let free = unit32(cross([planes[0][0], planes[0][1], planes[0][2]], [planes[1][0], planes[1][1], planes[1][2]]));
+        let (p0, p1) = if d > f32::EPSILON * 10.0 && q < stop_explosion {
+            d = 1.0 / d;
+            (scaled(&planes[0], (planes[0][3] - planes[1][3] * q) * d), scaled(&planes[1], (planes[1][3] - planes[0][3] * q) * d))
+        } else {
+            d = 1.0 / (q.abs() + 1.0);
+            (scaled(&planes[0], planes[0][3] * d), scaled(&planes[1], planes[1][3] * d))
+        };
+        let mut nor = [p0[0] + p1[0], p0[1] + p1[1], p0[2] + p1[2]];
+        if size == 3 {
+            let d = dot4(&planes[2], &[free[0], free[1], free[2], 0.0]);
+            if d.abs() > 0.02 {
+                let tmp = [0, 1, 2].map(|k| nor[k] + planes[2][k] * -planes[2][3]);
+                let along = (planes[2][0] * tmp[0] + planes[2][1] * tmp[1] + planes[2][2] * tmp[2]) / d;
+                nor = [0, 1, 2].map(|k| nor[k] - free[k] * along);
+            }
+        }
+        nor
+    } else if size == 1 {
+        if edges_len > 2 {
+            return Err("unsupported: solidify non-manifold corner of one plane over several edges".into());
+        }
+        scaled(&planes[0], planes[0][3])
+    } else {
+        return Err("unsupported: solidify non-manifold vertex without faces".into());
+    })
 }
 
 /// `1 / |a . b|`: how far to move along `b` to clear a plane `a` faces by one unit (`shell_v3v3_normalized_to_dist`).
@@ -374,7 +755,7 @@ fn safe_acos_approx(x: f32) -> f32 {
 
 /// `Mesh::vert_normals` in float32: each face's Newell normal weighted by its corner angle, summed in
 /// face order and normalized by division; a loose vertex's is its normalized position.
-pub(super) fn mesh_vertex_normals32(mesh: &IndexedMesh) -> Vec<F3> {
+pub fn mesh_vertex_normals32(mesh: &IndexedMesh) -> Vec<F3> {
     let at = |v: usize| mesh.positions[v].map(|x| x as f32);
     let unit_div = |a: F3| {
         let d = dot(a, a);
@@ -382,11 +763,7 @@ pub(super) fn mesh_vertex_normals32(mesh: &IndexedMesh) -> Vec<F3> {
     };
     let mut sum = vec![[0.0f32; 3]; mesh.positions.len()];
     let mut used = vec![false; mesh.positions.len()];
-    for range in mesh.faces() {
-        let mut normal = newell(&range.clone().map(|c| at(mesh.corner_verts[c])).collect::<Vec<_>>());
-        if normal == [0.0; 3] {
-            normal[2] = 1.0;
-        }
+    for (range, normal) in mesh.faces().into_iter().zip(true_normals(mesh)) {
         for c in range.clone() {
             let (prev, v, next) = corner_ring(mesh, &range, c);
             let factor = safe_acos_approx(dot(unit_div(sub(prev, v)), unit_div(sub(next, v))));
@@ -830,7 +1207,7 @@ pub fn extrude_region(mesh: &IndexedMesh, selected: &[bool], offset: impl Fn(usi
     for (f, range) in ranges.iter().enumerate() {
         face_of[range.clone()].fill(f);
     }
-    sides(&mut out, mesh, &boundary, &top, false, |f, ca, cb| match users[mesh.corner_edges[ca]].iter().find(|&&c| !selected[face_of[c]]) {
+    sides(&mut out, mesh, &boundary, &|_, v| v, &|_, v| top[v], false, |f, ca, cb| match users[mesh.corner_edges[ca]].iter().find(|&&c| !selected[face_of[c]]) {
         Some(&other) => other_face_corners(mesh, &ranges, &face_of, other, mesh.corner_verts[ca]),
         None => (f, ca, cb),
     });
