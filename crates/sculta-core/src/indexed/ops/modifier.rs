@@ -25,8 +25,8 @@ operators! {
         Ok(Nothing)
     }
 
-    fn mirror(object, use_axis: Axes = [true, false, false], use_bisect_axis: Axes => NONE, use_bisect_flip_axis: Axes => NONE, merge_threshold: f64 => 0.0) {
-        object.modify(|mesh| transform::mirror(mesh, use_axis))?;
+    fn mirror(object, use_axis: Axes = [true, false, false], use_bisect_axis: Axes = NONE, use_bisect_flip_axis: Axes = NONE, merge_threshold: f64 = 0.0) {
+        object.modify(|mesh| transform::mirror(mesh, use_axis, use_bisect_axis, use_bisect_flip_axis, (merge_threshold > 0.0).then_some(merge_threshold)))?;
         Ok(Nothing)
     }
 

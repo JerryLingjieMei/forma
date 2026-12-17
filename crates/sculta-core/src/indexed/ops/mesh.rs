@@ -168,6 +168,14 @@ operators! {
         Ok(Nothing)
     }
 
+    fn unsubdivide(object, iterations: i64 = 2) {
+        let chosen = object.select(None, None, None, "VERT")?;
+        if chosen.any {
+            object.edit(|mesh| merge::unsubdivide(mesh, &chosen.mask, iterations.max(1) as usize))?;
+        }
+        Ok(Nothing)
+    }
+
     fn remove_doubles(object, vertex_mask: Mask => None, edge_mask: Mask => None, face_mask: Mask => None, threshold: f64 = 0.0001, use_unselected: bool = false, use_sharp_edge_from_normals: bool => false) {
         object.select(None, None, None, "VERT")?;
         object.edit(|mesh| merge::weld(mesh, threshold, None, false))?;

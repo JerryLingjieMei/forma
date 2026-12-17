@@ -90,7 +90,10 @@ fn inset_keeps_bounds_and_face_index() {
 
 fn unit_cube() -> IndexedMesh {
     let positions: Vec<[f64; 3]> = (0..8).map(|i| [(i & 1) as f64, (i >> 1 & 1) as f64, (i >> 2) as f64]).collect();
-    let faces = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
+    cube_of(positions, [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]])
+}
+
+fn cube_of(positions: Vec<[f64; 3]>, faces: [[usize; 4]; 6]) -> IndexedMesh {
     let mut edges: Vec<[usize; 2]> = Vec::new();
     let mut corner_edges = Vec::new();
     for face in &faces {
@@ -187,7 +190,7 @@ fn native_mesh_ops_keep_bounds_and_topology() {
     let row = transform::array(&cube, 3, Vec3::X).unwrap();
     near(&row, [0.0; 3], [3.0, 1.0, 1.0]);
     let welded = merge::weld(&row.mesh, 1e-6, None, true).unwrap();
-    assert_eq!((welded.mesh.positions.len(), welded.mesh.face_sizes.len()), (16, 18));
+    assert_eq!((welded.mesh.positions.len(), welded.mesh.face_sizes.len()), (16, 16), "the faces the cubes share are doubles");
     assert_eq!(bmesh::separate_loose(&row.mesh).unwrap().len(), 3);
     let flipped = transform::flip_faces(&cube, &[true, true, true, true, true, true]).unwrap();
     assert_valid(&flipped, true);
@@ -317,7 +320,7 @@ fn attributes_follow_every_node_and_edit_mode_drops_unneeded_optional_layers() {
 }
 
 #[test]
-fn bridge_edge_loops_fills_between_rings_of_either_size() {
+fn bridge_edge_loops_fills_between_rings_of_either_size_and_keeps_one_ring() {
     use sculta_core::indexed::{bridge::bridge_edge_loops, IndexedMesh};
     let ring = |n: usize, z: f64, start: usize| -> (Vec<[f64; 3]>, Vec<[usize; 2]>) {
         let points = (0..n).map(|k| [(k as f64 * std::f64::consts::TAU / n as f64).cos(), (k as f64 * std::f64::consts::TAU / n as f64).sin(), z]).collect();
@@ -338,7 +341,8 @@ fn bridge_edge_loops_fills_between_rings_of_either_size() {
     }
     let (positions, edges) = ring(4, 0.0, 0);
     let single = IndexedMesh { positions, edges: edges.clone(), ..Default::default() };
-    assert!(bridge_edge_loops(&single, &vec![true; edges.len()]).unwrap_err().starts_with("unsupported: "));
+    let kept = bridge_edge_loops(&single, &vec![true; edges.len()]).unwrap();
+    assert_eq!((kept.mesh.positions.len(), kept.mesh.edges.len(), kept.mesh.face_sizes.len()), (4, 4, 0));
 }
 
 #[test]
@@ -385,4 +389,62 @@ fn skin_makes_closed_tubes_and_branch_hulls_with_blenders_counts() {
     within(&tee, [-1.0, -0.1, -0.1], [1.0, 1.0, 0.1]);
     assert_eq!((tee.mesh.positions.len(), tee.mesh.face_sizes.len()), (68, 66));
     assert!(skin::skin(&wire(vec![[0.0; 3], [1.0, 0.0, 0.0]], vec![[0, 1]]), &[[0.1, 0.1]; 2], &[false, false]).is_err());
+}
+
+/// The Mirror modifier's bisect and merge, counted as Blender 5.2 counts them (a unit cube across or against the plane).
+#[test]
+fn mirror_bisects_across_the_plane_and_merges_what_meets_it() {
+    use sculta_core::indexed::transform;
+    // Blender 5.2's mirror of procfunc's cube moved to x 0.4, its faces in the order that mesh has them.
+    let across = {
+        let positions = (0..8).map(|i| [if i < 4 { -0.6 } else { 1.4 }, [-1.0, -1.0, 1.0, 1.0][i % 4], [-1.0, 1.0, -1.0, 1.0][i % 4]]).collect();
+        let mut cube = cube_of(positions, [[0, 1, 3, 2], [2, 3, 7, 6], [6, 7, 5, 4], [4, 5, 1, 0], [2, 6, 4, 0], [7, 3, 1, 5]]);
+        cube.select = [vec![true; 8], vec![true; 12], vec![true; 6]];
+        cube
+    };
+    let x = [true, false, false];
+    let counts = |out: &sculta_core::indexed::Sourced| (out.mesh.positions.len(), out.mesh.edges.len(), out.mesh.face_sizes.len());
+    let selected = |out: &sculta_core::indexed::Sourced| out.select.clone().map(|t| t.unwrap().into_iter().filter(|&s| s).count());
+    let kept = transform::mirror(&across, x, x, [false; 3], None).unwrap();
+    assert_valid(&kept, false);
+    assert_eq!(counts(&kept), (16, 24, 10));
+    assert_eq!(selected(&kept), [8, 16, 6], "what the cut makes stays unselected");
+    assert!((bounds(&kept.mesh).1[0] - 1.4).abs() < 1e-6 && (bounds(&kept.mesh).0[0] + 1.4).abs() < 1e-6);
+    let merged = transform::mirror(&across, x, x, x, Some(0.001)).unwrap();
+    assert_valid(&merged, true);
+    assert_eq!(counts(&merged), (12, 20, 10));
+    assert_eq!(selected(&merged), [8, 16, 6]);
+    assert!((bounds(&merged.mesh).1[0] - 0.6).abs() < 1e-6 && (bounds(&merged.mesh).0[0] + 0.6).abs() < 1e-6);
+    let touching = transform::mirror(&unit_cube(), x, [false; 3], [false; 3], Some(0.001)).unwrap();
+    assert_eq!(touching.select.clone().map(|t| t.unwrap().len()), [12, 20, 11]);
+    assert_eq!(counts(&touching), (12, 20, 11));
+}
+
+#[test]
+fn weld_splits_pinched_faces_into_simple_cycles() {
+    use sculta_core::indexed::{merge, IndexedMesh};
+    // Hairpin: vertices 1 and 3 weld across vertex 2, collapsing the 2-edge spike and leaving one triangle.
+    let hairpin = IndexedMesh {
+        positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.5, 0.0], [1.0, 1e-5, 0.0], [0.0, 1.0, 0.0]],
+        edges: vec![[0, 1], [1, 2], [2, 3], [3, 4], [4, 0]],
+        face_sizes: vec![5],
+        corner_verts: vec![0, 1, 2, 3, 4],
+        corner_edges: vec![0, 1, 2, 3, 4],
+        ..Default::default()
+    };
+    let out = merge::weld(&hairpin, 1e-3, None, false).unwrap();
+    assert_valid(&out, false);
+    assert_eq!((out.mesh.positions.len(), out.mesh.edges.len(), out.mesh.face_sizes.len()), (4, 4, 1));
+    // Figure-8: vertices 1 and 4 weld, splitting the hexagon into two triangles.
+    let fig8 = IndexedMesh {
+        positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 1.0, 0.0], [1.0, 1e-5, 0.0], [0.0, 1.0, 0.0]],
+        edges: vec![[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 0]],
+        face_sizes: vec![6],
+        corner_verts: vec![0, 1, 2, 3, 4, 5],
+        corner_edges: vec![0, 1, 2, 3, 4, 5],
+        ..Default::default()
+    };
+    let out = merge::weld(&fig8, 1e-3, None, false).unwrap();
+    assert_valid(&out, false);
+    assert_eq!((out.mesh.positions.len(), out.mesh.edges.len(), out.mesh.face_sizes.len()), (5, 6, 2));
 }

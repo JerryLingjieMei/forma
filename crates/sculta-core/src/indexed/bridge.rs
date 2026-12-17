@@ -626,8 +626,8 @@ fn find_loops(mesh: &IndexedMesh, mask: &[bool]) -> Vec<(Vec<usize>, bool)> {
 }
 
 /// `bmo_bridge_loops_exec` for `SINGLE` over the selected edges `mask`: the new faces, selected, with the
-/// rest of the mesh as it was. Selected faces (Blender deletes them first), merge, twist and cuts are
-/// refused.
+/// rest of the mesh as it was; fewer than two loops cancel, as Blender's operator does, and keep the mesh.
+/// Selected faces (Blender deletes them first), merge, twist and cuts are refused.
 pub fn bridge_edge_loops(mesh: &IndexedMesh, mask: &[bool]) -> Result<Sourced, String> {
     mesh.validate()?;
     check(mask, mesh.edges.len(), "bridge_edge_loops")?;
@@ -639,7 +639,7 @@ pub fn bridge_edge_loops(mesh: &IndexedMesh, mask: &[bool]) -> Result<Sourced, S
     }
     let found = find_loops(mesh, mask);
     if found.len() < 2 {
-        return Err("unsupported: bridge_edge_loops: fewer than two edge loops".into());
+        return Ok(Sourced::identity(mesh));
     }
     let mut bridge = Bridge::new(mesh);
     let mut loops: Vec<Loop> = found.into_iter().map(|(verts, closed)| Loop { verts, closed, centre: [0.0; 3], normal: [0.0; 3] }).collect();

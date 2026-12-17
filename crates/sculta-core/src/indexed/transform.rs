@@ -1,6 +1,6 @@
 //! Rigid edits: face flips, applied object transforms and linear arrays.
 
-use super::{check, IndexedMesh, Row, Sourced};
+use super::{check, cut, merge, IndexedMesh, Row, Sourced};
 use crate::math::Vec3;
 
 type M3 = [[f64; 3]; 3];
@@ -139,15 +139,60 @@ pub fn flip_faces(mesh: &IndexedMesh, selected: &[bool]) -> Result<Sourced, Stri
     Ok(out)
 }
 
-/// The Mirror modifier without merging or bisecting: for each axis in order, the mesh so far and a
-/// copy mirrored through that axis's origin plane, its faces reversed with their first corner kept.
-pub fn mirror(mesh: &IndexedMesh, axes: [bool; 3]) -> Result<Sourced, String> {
+/// The Mirror modifier's default `bisect_threshold`.
+const BISECT_THRESHOLD: f64 = 0.001;
+
+/// `BKE_mesh_mirror_bisect_on_mirror_plane_for_modifier`: the part of `mesh` on the positive side of `axis`'s origin plane (the negative
+/// with `flip`), cut along it, the vertices within the threshold snapped onto it; with the vertices and faces the cut made, which BMesh
+/// leaves unselected (`BM_edge_split` and `BM_face_split` make them anew).
+fn bisected(mesh: &IndexedMesh, axis: usize, flip: bool) -> Result<(Sourced, Vec<bool>, Vec<bool>), String> {
+    let mut normal = [0.0; 3];
+    normal[axis] = if flip { 1.0 } else { -1.0 };
+    let all = vec![true; mesh.face_sizes.len()];
+    let (mut out, fresh_faces) = cut::bisect_marked(mesh, &all, true, Vec3::ZERO, Vec3::from_array(normal), false, false, false, BISECT_THRESHOLD)?;
+    let limit = BISECT_THRESHOLD as f32;
+    let outer: Vec<bool> = out.mesh.positions.iter().map(|p| (if flip { p[axis] as f32 } else { -(p[axis] as f32) }) - limit > 0.0).collect();
+    for p in out.mesh.positions.iter_mut().filter(|p| (p[axis] as f32).abs() < limit) {
+        p[axis] = 0.0;
+    }
+    let fresh_verts: Vec<bool> = (0..outer.len()).map(|v| out.vertex.entries(v).count() > 1).collect();
+    let kept_faces: Vec<bool> = out.mesh.faces().into_iter().map(|r| r.into_iter().all(|c| !outer[out.mesh.corner_verts[c]])).collect();
+    let keep: Vec<bool> = outer.iter().map(|&o| !o).collect();
+    let cleared = out.retain(&keep, &vec![true; out.mesh.edges.len()], &vec![true; out.mesh.face_sizes.len()]);
+    let pick = |flags: Vec<bool>, kept: &[bool]| flags.into_iter().zip(kept).filter(|&(_, &k)| k).map(|(f, _)| f).collect();
+    Ok((cleared, pick(fresh_verts, &keep), pick(fresh_faces, &kept_faces)))
+}
+
+/// The Mirror modifier (`BKE_mesh_mirror_apply_mirror_on_axis`): for each axis in order, the mesh so far (first bisected along the axis plane
+/// where `bisect` asks, keeping the negative side with `flip`) and a copy mirrored through that axis's origin plane, its faces reversed with
+/// their first corner kept. With a `merge` distance each vertex lying within it of its mirror image merges with it, the original surviving.
+/// The result's selection is the input's carried through, less what the bisect made.
+pub fn mirror(mesh: &IndexedMesh, axes: [bool; 3], bisect: [bool; 3], flip: [bool; 3], merge: Option<f64>) -> Result<Sourced, String> {
     mesh.validate()?;
     let mut out = Sourced::identity(mesh);
+    let mut select = std::mem::take(&mut out.mesh.select);
     for axis in (0..3).filter(|&axis| axes[axis]) {
+        if bisect[axis] {
+            // BMesh's conversion selects the vertices and edges of every selected face.
+            let counts = [out.mesh.positions.len(), out.mesh.edges.len(), out.mesh.face_sizes.len()];
+            select.iter_mut().zip(counts).for_each(|(table, count)| table.resize(count, false));
+            let chosen: Vec<_> = out.mesh.faces().into_iter().enumerate().filter(|&(f, _)| select[2][f]).map(|(_, r)| r).collect();
+            for range in chosen {
+                for c in range {
+                    select[0][out.mesh.corner_verts[c]] = true;
+                    select[1][out.mesh.corner_edges[c]] = true;
+                }
+            }
+            let (cut, fresh_verts, fresh_faces) = bisected(&out.mesh, axis, flip[axis])?;
+            select = [0, 1, 2].map(|d| cut.carried(d, &select[d]));
+            select[0].iter_mut().zip(&fresh_verts).filter(|(_, &fresh)| fresh).for_each(|(s, _)| *s = false);
+            select[2].iter_mut().zip(&fresh_faces).filter(|(_, &fresh)| fresh).for_each(|(s, _)| *s = false);
+            out = cut.over(&out);
+        }
         let half = out.mesh.clone();
         let nv = half.positions.len();
         let mut doubled = Sourced::identity(&half);
+        doubled.mesh.select = Default::default();
         for v in 0..nv {
             let mut p = half.positions[v];
             p[axis] = -p[axis];
@@ -161,8 +206,25 @@ pub fn mirror(mesh: &IndexedMesh, axes: [bool; 3]) -> Result<Sourced, String> {
             let corners: Vec<(usize, Row)> = reversed.map(|c| (half.corner_verts[c] + nv, smallvec::smallvec![(c, 1.0)])).collect();
             doubled.face(&[(f, 1.0)], &corners);
         }
+        select = [0, 1, 2].map(|d| doubled.carried(d, &select[d]));
         out = doubled.over(&out);
+        if let Some(distance) = merge {
+            let limit = distance as f32 * distance as f32;
+            let mut target: Vec<usize> = (0..2 * nv).collect();
+            for v in 0..nv {
+                let apart = (out.mesh.positions[v][axis] as f32) - (out.mesh.positions[nv + v][axis] as f32);
+                if apart * apart < limit {
+                    target[nv + v] = v;
+                }
+            }
+            if (nv..2 * nv).any(|v| target[v] != v) {
+                let welded = merge::weld_onto(&out.mesh, &target, true)?;
+                select = [0, 1, 2].map(|d| welded.carried(d, &select[d]));
+                out = welded.over(&out);
+            }
+        }
     }
+    out.select = select.map(Some);
     Ok(out)
 }
 

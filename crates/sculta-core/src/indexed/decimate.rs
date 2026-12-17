@@ -1,14 +1,14 @@
 //! The Decimate modifier's Collapse mode (`BM_mesh_decimate_collapse`) replayed on BMesh's own
-//! cycles: quads are cut into triangles (beauty), every edge gets a quadric cost in double
-//! precision, the cheapest edge collapses first in `BLI_heap` order with the neighbours' costs
-//! updated in disk-cycle order, and the triangles of a cut quad that stay together join again.
-//! Vertex, edge and UV values interpolate as the collapse does and are carried as weighted
-//! sources. Ngons, vertex groups, symmetry, flag-like edge layers (`sharp_edge`, `uv_seam`,
-//! `.hide_*`) and more than one UV map are refused.
+//! cycles: faces of more than three corners are cut into triangles (`BM_face_triangulate`, beauty),
+//! every edge gets a quadric cost in double precision, the cheapest edge collapses first in
+//! `BLI_heap` order with the neighbours' costs updated in disk-cycle order, and the triangles of a
+//! cut face that stay together join again. Vertex, edge and UV values interpolate as the collapse
+//! does and are carried as weighted sources. Vertex groups, symmetry, flag-like edge layers
+//! (`sharp_edge`, `uv_seam`, `.hide_*`) and more than one UV map are refused.
 
 use super::heap::Heap;
 use super::offset::{face_normal32, mesh_vertex_normals32};
-use super::sample::{cross, dot, sub, F3};
+use super::sample::{cross, dot, negated_axis_basis, polyfill, polyfill_beautify, rotate_beauty_area, sub, F3};
 use super::{Attribute, IndexedMesh, Row, Sourced, Values};
 use crate::math::Vec3;
 
@@ -334,33 +334,35 @@ impl Bm {
 
     // ---- triangulation -------------------------------------------------------------------
 
-    /// `bm_decim_triangulate_begin`; true when any quad was cut.
+    /// `BM_face_triangulate`'s triangles of face `f` (beauty) as its loops, in the order it makes them: a quad split by
+    /// `quad_split_02`, an n-gon ear clipped (`BLI_polyfill_calc`) in the plane of its normal and its diagonals rotated by
+    /// `BLI_polyfill_beautify`.
+    fn face_triangles(&self, f: usize) -> Vec<[usize; 3]> {
+        let loops = self.face_loops(f);
+        if let [l0, l1, l2, l3] = loops[..] {
+            let (l_v1, l_v2) = if quad_split_02([l0, l1, l2, l3].map(|l| self.co[self.lv[l]])) { (l0, l2) } else { (l1, l3) };
+            return vec![[l_v1, self.lnext[l_v1], l_v2], [l_v1, l_v2, self.lnext[l_v2]]];
+        }
+        let (u, v) = negated_axis_basis(self.fno[f]);
+        let coords: Vec<[f32; 2]> = loops.iter().map(|&l| [dot(u, self.co[self.lv[l]]), dot(v, self.co[self.lv[l]])]).collect();
+        let mut tris = polyfill(&coords);
+        polyfill_beautify(&coords, &mut tris);
+        tris.into_iter().map(|t| t.map(|k| loops[k])).collect()
+    }
+
+    /// `bm_decim_triangulate_begin`: every face of more than three corners cut into triangles; true when any was.
     fn triangulate_begin(&mut self) -> Result<bool, String> {
         let original = self.fl.len();
         let mut cut = false;
         for f in 0..original {
-            match self.flen[f] {
-                3 => continue,
-                4 => {}
-                n => return Err(format!("unsupported: decimate_collapse: a face of {n} corners")),
+            if self.flen[f] == 3 {
+                continue;
             }
             cut = true;
-            let l0 = self.fl[f];
-            let (l1, l2, l3) = (self.lnext[l0], self.lnext[self.lnext[l0]], self.lprev[l0]);
-            let (mut l_v1, mut l_v2) = (l1, l2);
-            let split_24 = quad_split_02([l0, l1, l2, l3].map(|l| self.co[self.lv[l]]));
-            if split_24 {
-                l_v1 = l0;
-            } else {
-                l_v2 = l3;
-            }
-            let loops = [l_v1, self.lnext[l_v1], l_v2, self.lnext[l_v2]];
-            let quad_no = self.fno[f];
-            let face_row = self.frow[f].clone();
+            let (face_no, face_row) = (self.fno[f], self.frow[f].clone());
             let mut made = Vec::new();
             let mut new_edges = Vec::new();
-            for tri in [[0, 1, 2], [0, 2, 3]] {
-                let ltri = tri.map(|k| loops[k]);
+            for ltri in self.face_triangles(f) {
                 let vs = ltri.map(|l| self.lv[l]);
                 let edges: Vec<usize> = (0..3)
                     .map(|k| match self.edge_between(vs[k], vs[(k + 1) % 3]) {
@@ -369,20 +371,19 @@ impl Bm {
                     })
                     .collect();
                 let ring: Vec<(usize, usize, Row, Uv)> = (0..3).map(|k| (vs[k], edges[k], self.lrow[ltri[k]].clone(), self.luv[ltri[k]])).collect();
-                let nf = self.make_face(&ring, quad_no, face_row.clone());
+                let nf = self.make_face(&ring, face_no, face_row.clone());
                 let first = self.fl[nf];
                 for &other in self.radial[self.le[first]].iter() {
                     if other != first && self.flen[self.lf[other]] == 3 && self.lv[self.lprev[first]] == self.lv[self.lprev[other]] {
                         return Err("unsupported: decimate_collapse: a duplicate triangle".into());
                     }
                 }
-                if made.is_empty() {
-                    new_edges = edges.into_iter().filter(|&e| self.radial[e].len() == 1).collect();
-                }
+                // An edge this triangle made has its loop alone.
+                new_edges.extend(edges.into_iter().filter(|&e| self.radial[e].len() == 1));
                 made.push(nf);
             }
-            let (keep, last) = (made[0], made[1]);
-            // `bmesh_face_swap_data(f, last)`: `f` takes the last triangle, which keeps the quad's normal; the quad's loops die with `last`.
+            let last = made.pop().expect("a cut face makes triangles");
+            // `bmesh_face_swap_data(f, last)`: `f` takes the last triangle, which keeps the face's normal; the face's loops die with `last`.
             for l in self.face_loops(f) {
                 self.lf[l] = last;
             }
@@ -394,9 +395,11 @@ impl Bm {
             self.fno.swap(f, last);
             self.fsel.swap(f, last);
             self.kill_face(last);
-            // The new face's normal is updated; the swapped-in one keeps the quad's.
-            let ring: Vec<F3> = self.face_loops(keep).iter().map(|&l| self.co[self.lv[l]]).collect();
-            self.fno[keep] = face_normal32(&ring);
+            // The other new faces' normals are updated; the swapped-in one keeps the face's.
+            for keep in made {
+                let ring: Vec<F3> = self.face_loops(keep).iter().map(|&l| self.co[self.lv[l]]).collect();
+                self.fno[keep] = face_normal32(&ring);
+            }
             for e in new_edges {
                 for &l in &self.radial[e].clone() {
                     self.ltag[l] = f as i64;
@@ -902,19 +905,7 @@ pub(super) fn rotate_beauty(co: [F3; 4]) -> f32 {
     if sign(cross2(v2, v3, v4) / no_scale) + sign(cross2(v2, v4, v1) / no_scale) == 0 {
         return f32::MAX;
     }
-    let eps_zero_area = 1e-12f32;
-    let (a234, a241, a123, a134) = (cross2(v2, v3, v4), cross2(v2, v4, v1), cross2(v1, v2, v3), cross2(v1, v3, v4));
-    if (a123 >= 0.0) != (a134 >= 0.0) || a123.abs() <= eps_zero_area || a134.abs() <= eps_zero_area {
-        return f32::MAX;
-    }
-    if (a234 >= 0.0) != (a241 >= 0.0) || a234.abs() <= eps_zero_area || a241.abs() <= eps_zero_area {
-        return -f32::MAX;
-    }
-    let len = |a: [f32; 2], b: [f32; 2]| ((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1])).sqrt();
-    let (l12, l23, l34, l41, l13, l24) = (len(v1, v2), len(v2, v3), len(v3, v4), len(v4, v1), len(v1, v3), len(v2, v4));
-    let fac24 = (a234.abs() / (l23 + l34 + l24)) + (a241.abs() / (l41 + l12 + l24));
-    let fac13 = (a123.abs() / (l12 + l23 + l13)) + (a134.abs() / (l34 + l41 + l13));
-    fac24 - fac13
+    rotate_beauty_area([v1, v2, v3, v4], false)
 }
 
 /// `BM_face_triangulate`'s beauty choice for a quad with corners `c` in order: whether it splits along the diagonal

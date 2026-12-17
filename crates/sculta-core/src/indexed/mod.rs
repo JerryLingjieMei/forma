@@ -241,22 +241,25 @@ impl Sourced {
     /// `mesh` with every element its own source.
     pub fn identity(mesh: &IndexedMesh) -> Self {
         let rows = |n: usize| Weights { offsets: (0..=n).collect(), sources: (0..n).collect(), weights: vec![1.0; n] };
-        let ((vertex, edge), (face, corner)) = rayon::join(
-            || rayon::join(|| rows(mesh.positions.len()), || rows(mesh.edges.len())),
-            || rayon::join(|| rows(mesh.face_sizes.len()), || rows(mesh.corner_verts.len())),
-        );
-        let (edge_ids, copy) = rayon::join(
-            || edge_index(mesh),
-            || IndexedMesh {
-                positions: mesh.positions.clone(),
-                edges: mesh.edges.clone(),
-                face_sizes: mesh.face_sizes.clone(),
-                corner_verts: mesh.corner_verts.clone(),
-                corner_edges: mesh.corner_edges.clone(),
-                select: mesh.select.clone(),
-                attributes: Vec::new(),
-            },
-        );
+        let copy_mesh = || IndexedMesh {
+            positions: mesh.positions.clone(),
+            edges: mesh.edges.clone(),
+            face_sizes: mesh.face_sizes.clone(),
+            corner_verts: mesh.corner_verts.clone(),
+            corner_edges: mesh.corner_edges.clone(),
+            select: mesh.select.clone(),
+            attributes: Vec::new(),
+        };
+        let ((vertex, edge, face, corner), (edge_ids, copy)) = if mesh.corner_verts.len() < PARALLEL_ROWS {
+            ((rows(mesh.positions.len()), rows(mesh.edges.len()), rows(mesh.face_sizes.len()), rows(mesh.corner_verts.len())), (edge_index(mesh), copy_mesh()))
+        } else {
+            let ((vertex, edge), (face, corner)) = rayon::join(
+                || rayon::join(|| rows(mesh.positions.len()), || rows(mesh.edges.len())),
+                || rayon::join(|| rows(mesh.face_sizes.len()), || rows(mesh.corner_verts.len())),
+            );
+            let pair = rayon::join(|| edge_index(mesh), copy_mesh);
+            ((vertex, edge, face, corner), pair)
+        };
         Sourced { vertex, edge, face, corner, edge_ids, mesh: copy, select: Default::default(), cleared: Vec::new(), replaced: Vec::new() }
     }
 
@@ -316,17 +319,18 @@ impl Sourced {
     /// Every attribute of `input` carried to this result through the rows of its domain.
     fn carry_attributes(&mut self, input: &IndexedMesh) -> Result<(), String> {
         use rayon::prelude::*;
-        self.mesh.attributes = input
-            .attributes
-            .par_iter()
-            .map(|a| match a.domain.as_str() {
-                "POINT" => Ok(self.vertex.gather(a)),
-                "EDGE" => Ok(self.edge.gather(a)),
-                "FACE" => Ok(self.face.gather(a)),
-                "CORNER" => Ok(self.corner.gather(a)),
-                other => Err(format!("attribute {} has domain {other}", a.name)),
-            })
-            .collect::<Result<_, _>>()?;
+        let gather = |a: &Attribute| match a.domain.as_str() {
+            "POINT" => Ok(self.vertex.gather(a)),
+            "EDGE" => Ok(self.edge.gather(a)),
+            "FACE" => Ok(self.face.gather(a)),
+            "CORNER" => Ok(self.corner.gather(a)),
+            other => Err(format!("attribute {} has domain {other}", a.name)),
+        };
+        self.mesh.attributes = if input.attributes.len() <= 1 || self.corner.offsets.len() < PARALLEL_ROWS {
+            input.attributes.iter().map(gather).collect::<Result<_, _>>()?
+        } else {
+            input.attributes.par_iter().map(gather).collect::<Result<_, _>>()?
+        };
         for computed in std::mem::take(&mut self.replaced) {
             match self.mesh.attributes.iter_mut().find(|a| a.name == computed.name) {
                 Some(carried) => *carried = computed,
@@ -464,7 +468,133 @@ fn edge_index(mesh: &IndexedMesh) -> Vec<smallvec::SmallVec<[(usize, usize); 4]>
     ids
 }
 
+/// Blender's `mesh_calc_edges` hashes edges into this many maps (by low vertex) once a mesh has `EDGE_MAPS_FACES` faces.
+const EDGE_MAPS: usize = 8;
+const EDGE_MAPS_FACES: usize = 1000;
+
 impl IndexedMesh {
+    /// Blender's `from_pydata` mesh: positions in single precision; the wire `edges` given first as given, then the edges the
+    /// faces imply, each once as `(low, high)` in the order `mesh_calc_edges` makes them (its edge maps are keyed by the low
+    /// vertex: one for fewer than `EDGE_MAPS_FACES` faces, else `EDGE_MAPS`, each keeping its first-seen order); shading is flat
+    /// and every element is selected.
+    pub fn from_pydata(positions: &[[f64; 3]], edges: Vec<[usize; 2]>, faces: &[Vec<usize>]) -> Result<IndexedMesh, String> {
+        let face_sizes: Vec<usize> = faces.iter().map(Vec::len).collect();
+        let mut face_corners = Vec::with_capacity(face_sizes.iter().sum());
+        for face in faces {
+            face_corners.extend_from_slice(face);
+        }
+        Self::from_topology(positions, edges, &face_corners, &face_sizes)
+    }
+
+    /// Flat-array form of [`IndexedMesh::from_pydata`]: `face_corners` holds every face's vertex indices end to end,
+    /// with lengths `face_sizes`. Produces the exact same mesh without per-face allocations.
+    pub fn from_topology(positions: &[[f64; 3]], mut edges: Vec<[usize; 2]>, face_corners: &[usize], face_sizes: &[usize]) -> Result<IndexedMesh, String> {
+        if face_sizes.iter().sum::<usize>() != face_corners.len() {
+            return Err("from_pydata: face_sizes sum differs from face_corners length".into());
+        }
+        let positions: Vec<[f64; 3]> = positions.iter().map(|p| p.map(|x| x as f32 as f64)).collect();
+        let nv = positions.len();
+        if face_corners.iter().chain(edges.iter().flatten()).any(|&i| i >= nv) {
+            return Err("from_pydata: an index past the vertices".into());
+        }
+        let cap = ((edges.len() + face_corners.len()).max(4) * 2).next_power_of_two();
+        let mask = cap - 1;
+        let mut table: Vec<(usize, usize, usize)> = vec![(usize::MAX, 0, 0); cap];
+        let hash = |lo: usize, hi: usize| -> usize {
+            ((lo as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (hi as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)) as usize & mask
+        };
+        for (i, &[a, b]) in edges.iter().enumerate() {
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            let mut slot = hash(lo, hi);
+            loop {
+                let entry = &mut table[slot];
+                if entry.0 == usize::MAX {
+                    *entry = (lo, hi, i);
+                    break;
+                }
+                if entry.0 == lo && entry.1 == hi {
+                    entry.2 = i;
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        let maps = if face_sizes.len() < EDGE_MAPS_FACES { 1 } else { EDGE_MAPS };
+        let mut made: Vec<Vec<[usize; 2]>> = vec![vec![]; maps];
+        let mut start = 0;
+        for &size in face_sizes {
+            if size > 0 {
+                let ring = &face_corners[start..start + size];
+                let mut u = ring[size - 1];
+                for &v in ring {
+                    let (lo, hi) = if u <= v { (u, v) } else { (v, u) };
+                    let mut slot = hash(lo, hi);
+                    loop {
+                        let entry = &mut table[slot];
+                        if entry.0 == usize::MAX {
+                            *entry = (lo, hi, usize::MAX);
+                            made[lo % maps].push([lo, hi]);
+                            break;
+                        }
+                        if entry.0 == lo && entry.1 == hi {
+                            break;
+                        }
+                        slot = (slot + 1) & mask;
+                    }
+                    u = v;
+                }
+            }
+            start += size;
+        }
+        let added: usize = made.iter().map(Vec::len).sum();
+        edges.reserve(added);
+        for bucket in made {
+            for [lo, hi] in bucket {
+                let id = edges.len();
+                edges.push([lo, hi]);
+                let mut slot = hash(lo, hi);
+                loop {
+                    let entry = &mut table[slot];
+                    if entry.0 == lo && entry.1 == hi {
+                        entry.2 = id;
+                        break;
+                    }
+                    slot = (slot + 1) & mask;
+                }
+            }
+        }
+        let corner_verts = face_corners.to_vec();
+        let mut corner_edges = Vec::with_capacity(face_corners.len());
+        start = 0;
+        for &size in face_sizes {
+            if size > 0 {
+                let ring = &face_corners[start..start + size];
+                for k in 0..size {
+                    let u = ring[k];
+                    let v = ring[if k + 1 == size { 0 } else { k + 1 }];
+                    let (lo, hi) = if u <= v { (u, v) } else { (v, u) };
+                    let mut slot = hash(lo, hi);
+                    loop {
+                        let entry = table[slot];
+                        if entry.0 == lo && entry.1 == hi {
+                            corner_edges.push(entry.2);
+                            break;
+                        }
+                        slot = (slot + 1) & mask;
+                    }
+                }
+            }
+            start += size;
+        }
+        let attributes = if face_sizes.is_empty() {
+            vec![]
+        } else {
+            vec![Attribute { name: "sharp_face".into(), domain: "FACE".into(), data_type: "BOOLEAN".into(), width: 1, values: Values::Bool(vec![true; face_sizes.len()]) }]
+        };
+        let select = [positions.len(), edges.len(), face_sizes.len()].map(|n| vec![true; n]);
+        Ok(IndexedMesh { positions, edges, face_sizes: face_sizes.to_vec(), corner_verts, corner_edges, select, attributes })
+    }
+
     /// Each face's corner range.
     pub fn faces(&self) -> Vec<Range<usize>> {
         let mut start = 0;

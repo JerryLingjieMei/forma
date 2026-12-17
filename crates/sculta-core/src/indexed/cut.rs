@@ -148,6 +148,13 @@ fn split_edge(out: &mut Sourced, mesh: &IndexedMesh, e: usize, ts: &[f64]) -> Ve
 /// neighbouring corners at their vertices and its face data the face across its first cut edge.
 #[allow(clippy::too_many_arguments)]
 pub fn bisect(mesh: &IndexedMesh, faces: &[bool], everything: bool, point: Vec3, normal: Vec3, fill: bool, clear_inner: bool, clear_outer: bool, threshold: f64) -> Result<Sourced, String> {
+    bisect_marked(mesh, faces, everything, point, normal, fill, clear_inner, clear_outer, threshold).map(|(out, _)| out)
+}
+
+/// [`bisect`], and which of the faces before any clearing or filling a split made anew: `BM_face_split` cuts from the lower corner to the
+/// higher, makes the run from the higher round to the lower a new face and leaves the other to the original.
+#[allow(clippy::too_many_arguments)]
+pub fn bisect_marked(mesh: &IndexedMesh, faces: &[bool], everything: bool, point: Vec3, normal: Vec3, fill: bool, clear_inner: bool, clear_outer: bool, threshold: f64) -> Result<(Sourced, Vec<bool>), String> {
     mesh.validate()?;
     check(faces, mesh.face_sizes.len(), "bisect")?;
     if normal.normalized() == Vec3::ZERO {
@@ -181,6 +188,7 @@ pub fn bisect(mesh: &IndexedMesh, faces: &[bool], everything: bool, point: Vec3,
     // Every vertex, and every edge but those the plane splits, whose halves follow.
     let crossed: Vec<bool> = mesh.edges.iter().enumerate().map(|(e, &[a, b])| sel_edge[e] && side(dist[a]) * side(dist[b]) < 0).collect();
     let mut out = Sourced::default();
+    let mut fresh: Vec<bool> = Vec::new();
     for v in 0..nv {
         out.vertex(mesh.p(v), &[(v, 1.0)]);
     }
@@ -204,11 +212,12 @@ pub fn bisect(mesh: &IndexedMesh, faces: &[bool], everything: bool, point: Vec3,
         }
         if !(below && above && (faces[f] || everything)) && range.clone().all(|c| inner[mesh.corner_edges[c]].is_empty()) {
             out.copy_face(mesh, f, range.clone(), |v| v);
+            fresh.push(false);
             continue;
         }
         let ring = ring_with(mesh, range, &inner);
         let sides: Vec<i32> = ring.iter().map(|&(v, _)| if v >= nv { 0 } else { side(dist[v]) }).collect();
-        let mut pieces = vec![(0..ring.len()).collect::<Vec<usize>>()];
+        let mut pieces = vec![((0..ring.len()).collect::<Vec<usize>>(), false)];
         if (faces[f] || everything) && sides.contains(&-1) && sides.contains(&1) {
             // Blender's `bm_face_bisect_verts`: the on-plane corners sorted across the face, each pair
             // between them split while inside; a corner whose neighbours lie on one side (or a span of
@@ -277,22 +286,23 @@ pub fn bisect(mesh: &IndexedMesh, faces: &[bool], everything: bool, point: Vec3,
                 if !inside {
                     continue;
                 }
-                let Some(i) = pieces.iter().position(|p| p.contains(&a) && p.contains(&b)) else { continue };
-                let (pa, pb) = (pieces[i].iter().position(|&k| k == a).unwrap(), pieces[i].iter().position(|&k| k == b).unwrap());
+                let Some(i) = pieces.iter().position(|p| p.0.contains(&a) && p.0.contains(&b)) else { continue };
+                let (pa, pb) = (pieces[i].0.iter().position(|&k| k == a).unwrap(), pieces[i].0.iter().position(|&k| k == b).unwrap());
                 let (pa, pb) = (pa.min(pb), pa.max(pb));
-                if pb - pa == 1 || pb - pa + 1 == pieces[i].len() {
+                if pb - pa == 1 || pb - pa + 1 == pieces[i].0.len() {
                     continue;
                 }
                 // `BM_face_split(l_a, l_b)` makes the cut edge from the lower corner to the higher one, and a later cut interpolates along that direction.
                 out.edge(ring[a].0, ring[b].0, &[]);
-                let piece = pieces.swap_remove(i);
-                pieces.push(piece[pa..=pb].to_vec());
-                pieces.push(piece[pb..].iter().chain(&piece[..=pa]).copied().collect());
+                let (piece, made) = pieces.swap_remove(i);
+                pieces.push((piece[pa..=pb].to_vec(), made));
+                pieces.push((piece[pb..].iter().chain(&piece[..=pa]).copied().collect(), true));
             }
         }
-        for piece in pieces.into_iter().filter(|p| p.len() >= 3) {
+        for (piece, made) in pieces.into_iter().filter(|p| p.0.len() >= 3) {
             let corners: Vec<(usize, Row)> = piece.into_iter().map(|k| ring[k].clone()).collect();
             out.face(&[(f, 1.0)], &corners);
+            fresh.push(made);
         }
     }
     if clear_inner || clear_outer {
@@ -497,7 +507,7 @@ pub fn bisect(mesh: &IndexedMesh, faces: &[bool], everything: bool, point: Vec3,
     let along = out.mesh.edges.iter().map(|&[a, b]| cut[a] && cut[b]).collect();
     let filled = (0..nf).map(|f| f >= unfilled || returned.contains(&f)).collect();
     out.select = [Some(cut), Some(along), Some(filled)];
-    Ok(out)
+    Ok((out, fresh))
 }
 
 /// The faces `bmo_triangle_fill_exec` makes over the cut network `cut` (`(edge, a, b)`): the scan fill's

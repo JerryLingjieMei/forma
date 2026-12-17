@@ -588,13 +588,276 @@ pub fn dissolve_verts(mesh: &IndexedMesh, selected: &[bool]) -> Result<Sourced, 
     Ok(out)
 }
 
+/// The vertices joined to `v` by an edge, with the faces on each: faces of the ring list or wire edges.
+fn edge_ends(faces: &[(usize, Ring)], faces_of: &[Vec<usize>], wires: &BTreeSet<(usize, usize)>, v: usize) -> Vec<(usize, usize)> {
+    let mut ends: BTreeMap<usize, usize> = BTreeMap::new();
+    for &f in &faces_of[v] {
+        let ring = &faces[f].1;
+        for k in (0..ring.len()).filter(|&k| ring[k].0 == v) {
+            *ends.entry(ring[(k + 1) % ring.len()].0).or_default() += 1;
+            *ends.entry(ring[(k + ring.len() - 1) % ring.len()].0).or_default() += 1;
+        }
+    }
+    for &(a, b) in wires {
+        if a == v || b == v {
+            ends.entry(if a == v { b } else { a }).or_default();
+        }
+    }
+    ends.into_iter().collect()
+}
+
+/// How `bm_vert_dissolve_fan_or_chain_test` sorts a vertex: its fan of faces or its chain of two edges.
+#[derive(Clone, Copy, PartialEq)]
+enum Dissolve {
+    InteriorFan,
+    InteriorChain,
+    BoundaryFan,
+    WireChain,
+}
+
+fn face_exists(faces: &[(usize, Ring)], cycle: &[usize]) -> bool {
+    let mut want = cycle.to_vec();
+    want.sort_unstable();
+    faces.iter().any(|(_, ring)| {
+        let mut have: Vec<usize> = ring.iter().map(|c| c.0).collect();
+        have.sort_unstable();
+        have == want
+    })
+}
+
+/// The ears of a fan vertex: per face at `v` its `(face, previous, next)`.
+fn ears(faces: &[(usize, Ring)], faces_of: &[Vec<usize>], v: usize) -> Vec<(usize, usize, usize)> {
+    let mut out = Vec::new();
+    for &f in &faces_of[v] {
+        let ring = &faces[f].1;
+        for k in (0..ring.len()).filter(|&k| ring[k].0 == v) {
+            out.push((f, ring[(k + ring.len() - 1) % ring.len()].0, ring[(k + 1) % ring.len()].0));
+        }
+    }
+    out
+}
+
+/// The ring a fan's ears leave when `v` dissolves, in face order, and whether it closes.
+fn ear_ring(ears: &[(usize, usize, usize)]) -> Option<Vec<usize>> {
+    let prev_of: HashMap<usize, usize> = ears.iter().map(|&(_, p, n)| (n, p)).collect();
+    let tails: Vec<usize> = ears.iter().map(|e| e.2).filter(|n| !ears.iter().any(|e| e.1 == *n)).collect();
+    let start = *tails.first().unwrap_or(&ears.first()?.2);
+    let (mut ring, mut x) = (vec![start], start);
+    while let Some(&p) = prev_of.get(&x) {
+        if p == start {
+            break;
+        }
+        ring.push(p);
+        x = p;
+        if ring.len() > ears.len() + 1 {
+            return None;
+        }
+    }
+    Some(ring)
+}
+
+fn dissolve_test(faces: &[(usize, Ring)], faces_of: &[Vec<usize>], wires: &BTreeSet<(usize, usize)>, v: usize, duplicates: bool) -> Option<Dissolve> {
+    let ends = edge_ends(faces, faces_of, wires, v);
+    if ends.len() > 4 {
+        return None;
+    }
+    let count = |kind: usize| ends.iter().filter(|&&(_, n)| n == kind).count();
+    let (wire, boundary, manifold) = (count(0), count(1), count(2));
+    if wire + boundary + manifold != ends.len() {
+        return None;
+    }
+    let method = if (ends.len() == 4 || ends.len() == 3) && boundary == 0 && manifold == ends.len() {
+        Dissolve::InteriorFan
+    } else if ends.len() == 3 && boundary == 2 && manifold == 1 {
+        Dissolve::BoundaryFan
+    } else if ends.len() == 2 && wire == 2 {
+        Dissolve::WireChain
+    } else if ends.len() == 2 && manifold == 2 {
+        Dissolve::InteriorChain
+    } else {
+        return None;
+    };
+    if !duplicates || matches!(method, Dissolve::WireChain | Dissolve::InteriorChain) {
+        return Some(method);
+    }
+    let ears = ears(faces, faces_of, v);
+    if method == Dissolve::BoundaryFan {
+        let far: Vec<usize> = ends.iter().filter(|&&(_, n)| n == 1).map(|e| e.0).collect();
+        let spans = |a: usize, b: usize| faces.iter().any(|(_, ring)| (0..ring.len()).any(|k| key(ring[k].0, ring[(k + 1) % ring.len()].0) == key(a, b)));
+        if spans(far[0], far[1]) {
+            return None;
+        }
+    }
+    if method == Dissolve::InteriorFan {
+        if let Some(ring) = ear_ring(&ears) {
+            if ring.len() >= 3 && face_exists(&faces.iter().filter(|(_, r)| !r.is_empty()).cloned().collect::<Vec<_>>(), &ring) {
+                return None;
+            }
+        }
+    }
+    let mut remainders: Vec<Vec<usize>> = Vec::new();
+    for &(f, p, n) in &ears {
+        let ring = &faces[f].1;
+        if ring.len() > 3 {
+            if face_exists(faces, &[p, v, n]) {
+                return None;
+            }
+            let mut rest: Vec<usize> = ring.iter().map(|c| c.0).filter(|&u| u != v).collect();
+            rest.sort_unstable();
+            if remainders.contains(&rest) {
+                return None;
+            }
+            remainders.push(rest);
+        }
+    }
+    Some(method)
+}
+
+fn dissolve(faces: &mut [(usize, Ring)], faces_of: &mut [Vec<usize>], wires: &mut BTreeSet<(usize, usize)>, edge_rows: &mut HashMap<(usize, usize), Row>, v: usize) -> Vec<(usize, Ring)> {
+    let method = match dissolve_test(faces, faces_of, wires, v, true) {
+        Some(m) => m,
+        None => return Vec::new(),
+    };
+    let ends: Vec<usize> = edge_ends(faces, faces_of, wires, v).into_iter().map(|e| e.0).collect();
+    let mut added: Vec<(usize, Ring)> = Vec::new();
+    if matches!(method, Dissolve::WireChain | Dissolve::InteriorChain) {
+        let row = edge_rows.get(&key(v, ends[1])).cloned().unwrap_or_default();
+        edge_rows.insert(key(ends[0], ends[1]), row);
+        if method == Dissolve::WireChain {
+            wires.remove(&key(v, ends[0]));
+            wires.remove(&key(v, ends[1]));
+            wires.insert(key(ends[0], ends[1]));
+        }
+        for f in faces_of[v].clone() {
+            faces[f].1.retain(|c| c.0 != v);
+            if faces[f].1.len() < 3 {
+                for u in faces[f].1.iter().map(|c| c.0).collect::<Vec<_>>() {
+                    faces_of[u].retain(|&g| g != f);
+                }
+                faces[f].1.clear();
+            }
+        }
+        faces_of[v].clear();
+        return Vec::new();
+    }
+    let ears = ears(faces, faces_of, v);
+    let ring = ear_ring(&ears).unwrap_or_default();
+    let joined: Ring = ring.iter().filter_map(|&x| ears.iter().find_map(|&(f, _, _)| faces[f].1.iter().find(|c| c.0 == x).cloned())).collect();
+    for &(f, p, n) in &ears {
+        let rows = [edge_rows.get(&key(v, p)).cloned(), edge_rows.get(&key(v, n)).cloned()];
+        if faces[f].1.len() > 3 {
+            edge_rows.entry(key(p, n)).or_insert_with(|| rows[0].clone().or(rows[1].clone()).unwrap_or_default());
+        }
+    }
+    let first = ears.first().map_or(0, |e| faces[e.0].0);
+    let mut rest: Vec<(usize, Ring)> = Vec::new();
+    for &(f, _, _) in &ears {
+        if faces[f].1.len() > 3 {
+            rest.push((faces[f].0, faces[f].1.iter().filter(|c| c.0 != v).cloned().collect()));
+        }
+    }
+    for f in faces_of[v].clone() {
+        for u in faces[f].1.iter().map(|c| c.0).collect::<Vec<_>>() {
+            faces_of[u].retain(|&g| g != f);
+        }
+        faces[f].1.clear();
+    }
+    faces_of[v].clear();
+    if ring.len() >= 3 {
+        rest.push((first, joined));
+    }
+    added.extend(rest);
+    added
+}
+
+/// `mesh.unsubdivide` (`BM_mesh_decimate_unsubdivide_ex`): per iteration the tagged vertices a fan or chain
+/// of up to four edges allows are 2-coloured over the mesh from the first allowed one, and the vertices of the
+/// colour that is not kept dissolve in index order, each as a fan (every face around it split into its ear,
+/// the ears joined) or as a chain; a dissolve that would repeat a face is refused.
+pub fn unsubdivide(mesh: &IndexedMesh, selected: &[bool], iterations: usize) -> Result<Sourced, String> {
+    mesh.validate()?;
+    check(selected, mesh.positions.len(), "unsubdivide")?;
+    let n = mesh.positions.len();
+    let mut faces = rings(mesh);
+    let mut edge_rows = original_edge_rows(mesh);
+    let on_face: std::collections::HashSet<(usize, usize)> = faces.iter().flat_map(|(_, ring)| (0..ring.len()).map(move |k| key(ring[k].0, ring[(k + 1) % ring.len()].0))).collect();
+    let mut wires: BTreeSet<(usize, usize)> = mesh.edges.iter().map(|&[a, b]| key(a, b)).filter(|k| !on_face.contains(k)).collect();
+    let mut faces_of: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, (_, ring)) in faces.iter().enumerate() {
+        for c in ring {
+            faces_of[c.0].push(i);
+        }
+    }
+    for _ in 0..iterations.max(1) {
+        let mut state: Vec<i8> = (0..n).map(|v| if selected[v] && dissolve_test(&faces, &faces_of, &wires, v, false).is_some() { 0 } else { 1 }).collect();
+        let mut marked = false;
+        for v in 0..n {
+            if state[v] != 0 {
+                continue;
+            }
+            state[v] = 1;
+            let mut keep = vec![v];
+            loop {
+                let mut collapse: Vec<usize> = Vec::new();
+                for &u in &keep {
+                    for (w, _) in edge_ends(&faces, &faces_of, &wires, u) {
+                        if state[w] == 0 {
+                            state[w] = -1;
+                            collapse.push(w);
+                        }
+                    }
+                }
+                if collapse.is_empty() {
+                    break;
+                }
+                marked = true;
+                keep.clear();
+                for &u in &collapse {
+                    for (w, _) in edge_ends(&faces, &faces_of, &wires, u) {
+                        if state[w] == 0 {
+                            state[w] = 1;
+                            keep.push(w);
+                        }
+                    }
+                }
+                if keep.is_empty() {
+                    break;
+                }
+            }
+        }
+        if !marked {
+            break;
+        }
+        for v in (0..n).filter(|&v| state[v] == -1) {
+            let added = dissolve(&mut faces, &mut faces_of, &mut wires, &mut edge_rows, v);
+            for face in added {
+                let id = faces.len();
+                for c in &face.1 {
+                    faces_of[c.0].push(id);
+                }
+                faces.push(face);
+            }
+        }
+        faces.retain(|(_, ring)| !ring.is_empty());
+        faces_of = vec![Vec::new(); n];
+        for (i, (_, ring)) in faces.iter().enumerate() {
+            for c in ring {
+                faces_of[c.0].push(i);
+            }
+        }
+    }
+    faces.retain(|(_, ring)| !ring.is_empty());
+    let mut out = emit(mesh, &faces, &edge_rows, &wires);
+    out.select_faces(vec![false; out.mesh.face_sizes.len()]);
+    Ok(out)
+}
+
 /// Merge by distance (`mesh_merge_by_distance_all`): each vertex of `mask` (every vertex without one)
 /// within `distance` of an earlier kept vertex of `mask` merges into it; edges and corners that
 /// collapse are dropped, and faces left below three corners go. With `mix` (the Weld modifier, Merge
 /// by Distance) a merged vertex and a merged edge take the mean of their group's attributes and
 /// positions; without it (BMesh remove doubles) the kept vertex and the first edge keep their own.
 pub fn weld(mesh: &IndexedMesh, distance: f64, mask: Option<&[bool]>, mix: bool) -> Result<Sourced, String> {
-    mesh.validate()?;
     let nv = mesh.positions.len();
     if let Some(mask) = mask {
         check(mask, nv, "weld")?;
@@ -614,6 +877,13 @@ pub fn weld(mesh: &IndexedMesh, distance: f64, mask: Option<&[bool]>, mix: bool)
             None => grid.entry(at).or_default().push(v),
         }
     }
+    weld_onto(mesh, &target, mix)
+}
+
+/// The mesh with each vertex merged into `target[v]` (itself where it stays), as [`weld`] merges what it finds.
+pub fn weld_onto(mesh: &IndexedMesh, target: &[usize], mix: bool) -> Result<Sourced, String> {
+    mesh.validate()?;
+    let nv = mesh.positions.len();
     let mut members: Vec<Vec<usize>> = vec![Vec::new(); nv];
     for v in (0..nv).filter(|&v| mix || target[v] == v) {
         members[target[v]].push(v);
@@ -648,36 +918,70 @@ pub fn weld(mesh: &IndexedMesh, distance: f64, mask: Option<&[bool]>, mix: bool)
         out.edge(kept[a], kept[b], &row);
     }
     // Consecutive corners that land on one vertex collapse into one: the first keeps its data, or
-    // with `mix` the collapsed corners take their mean.
+    // with `mix` the collapsed corners take their mean. A face pinched at a non-adjacent repeated
+    // vertex splits into simple cycles (hairpins drop, figure-8s split), matching BMesh.
     use rayon::prelude::*;
-    let faces: Vec<Option<Vec<(usize, Row)>>> = rings(mesh)
-        .into_par_iter()
-        .map(|(_, ring)| {
-            let mut groups: Vec<(usize, Vec<Row>)> = Vec::new();
-            for (v, row) in ring {
-                match groups.last_mut() {
-                    Some((last, rows)) if *last == kept[v] => rows.push(row),
-                    _ => groups.push((kept[v], vec![row])),
+    let collapse = |(_, ring): (usize, Vec<(usize, Row)>)| {
+        let touched = ring.iter().any(|&(v, _)| members[target[v]].len() > 1);
+        let mut groups: Vec<(usize, Vec<Row>)> = Vec::new();
+        for (v, row) in ring {
+            match groups.last_mut() {
+                Some((last, rows)) if *last == kept[v] => rows.push(row),
+                _ => groups.push((kept[v], vec![row])),
+            }
+        }
+        if groups.len() > 1 && groups[0].0 == groups[groups.len() - 1].0 {
+            let (_, mut tail) = groups.pop().unwrap();
+            tail.append(&mut groups[0].1);
+            groups[0].1 = tail;
+        }
+        let corners: Vec<(usize, Row)> = groups
+            .into_iter()
+            .map(|(v, rows)| {
+                let w = 1.0 / rows.len() as f64;
+                let row = if mix { rows.iter().flatten().map(|&(s, x)| (s, x * w)).collect() } else { rows[0].clone() };
+                (v, row)
+            })
+            .collect();
+        let mut stack: Vec<(usize, Row)> = Vec::with_capacity(corners.len());
+        let mut simple: Vec<Vec<(usize, Row)>> = Vec::new();
+        for corner in corners {
+            if let Some(pos) = stack.iter().position(|(u, _)| *u == corner.0) {
+                let cycle = stack.split_off(pos);
+                let pivot = cycle[0].clone();
+                if cycle.len() >= 3 {
+                    simple.push(cycle);
+                }
+                stack.push(pivot);
+            } else {
+                stack.push(corner);
+            }
+        }
+        if stack.len() >= 3 {
+            simple.push(stack);
+        }
+        (touched, simple)
+    };
+    let all_rings = rings(mesh);
+    let faces: Vec<(bool, Vec<Vec<(usize, Row)>>)> = if all_rings.len() < 4096 {
+        all_rings.into_iter().map(collapse).collect()
+    } else {
+        all_rings.into_par_iter().map(collapse).collect()
+    };
+    // With `mix` (the Weld modifier's `weld_poly_find_doubles`) a face a merge touched is dropped when an earlier one runs through the same
+    // vertices, either way round.
+    let mut seen: std::collections::HashSet<Vec<usize>> = std::collections::HashSet::new();
+    for (f, (touched, cycles)) in faces.into_iter().enumerate() {
+        for corners in cycles {
+            if mix && touched {
+                let ring: Vec<usize> = corners.iter().map(|c| c.0).collect();
+                let start = (0..ring.len()).min_by_key(|&k| ring[k]).unwrap_or(0);
+                let forward: Vec<usize> = (0..ring.len()).map(|k| ring[(start + k) % ring.len()]).collect();
+                let backward: Vec<usize> = (0..ring.len()).map(|k| ring[(start + ring.len() - k) % ring.len()]).collect();
+                if !seen.insert(forward.min(backward)) {
+                    continue;
                 }
             }
-            if groups.len() > 1 && groups[0].0 == groups[groups.len() - 1].0 {
-                let (_, mut tail) = groups.pop().unwrap();
-                tail.append(&mut groups[0].1);
-                groups[0].1 = tail;
-            }
-            let corners: Vec<(usize, Row)> = groups
-                .into_iter()
-                .map(|(v, rows)| {
-                    let w = 1.0 / rows.len() as f64;
-                    let row = if mix { rows.iter().flatten().map(|&(s, x)| (s, x * w)).collect() } else { rows[0].clone() };
-                    (v, row)
-                })
-                .collect();
-            (corners.len() >= 3).then_some(corners)
-        })
-        .collect();
-    for (f, corners) in faces.into_iter().enumerate() {
-        if let Some(corners) = corners {
             out.face(&[(f, 1.0)], &corners);
         }
     }

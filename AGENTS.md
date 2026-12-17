@@ -129,7 +129,7 @@ sculta spec --gbnf > sculta_pipe.gbnf
 
 ## 6. Fork: Blender's operators without Blender (`sculta_core::indexed`)
 
-This fork (branch `cities`) adds a replacement for Blender's mesh operators on top of upstream `main`, at the level of procfunc's `pf.ops`: generic operators only. Application kernels live in the application (Infinigen Cities: `forma_cities/` beside this submodule). Keep every other file equal to upstream and rebase onto upstream `main`, never merge it in. The only delta beyond `indexed` is Pipe `join([meshes])` (a disjoint join, no boolean).
+This fork (branch `cities`) adds a replacement for Blender's mesh operators and Geometry Nodes on top of upstream `main`, at the level of procfunc's `pf.ops` and `pf.nodes`: generic operators and nodes only. Application kernels live in the application (Infinigen Cities: `forma_cities/` beside this submodule). Keep every other file equal to upstream and rebase onto upstream `main`, never merge it in. The only delta beyond `indexed` and `nodes` is Pipe `join([meshes])` (a disjoint join, no boolean).
 
 ```
 indexed/ops/mod.rs          Object (mesh, matrix, select mode), Arguments, TABLE, operators!
@@ -137,6 +137,7 @@ indexed/ops/mesh.rs         pf.ops.mesh: inset, bisect, extrude_faces, ...      
 indexed/ops/modifier.rs     pf.ops.modifier: solidify, array, skin, ...         its arguments, defaults,
 indexed/ops/{object,uv,attr,geo,bmesh}.rs                                       refusals and call order
 indexed/{offset,cut,merge,bevel,bmesh,...}.rs    kernels: IndexedMesh -> Sourced
+nodes/mod.rs                Geometry Nodes: Node graphs, Eval (geometry nodes), field.rs (fields), wire.rs (JSON)
 ```
 
 - An operator has procfunc's name, argument names, order and defaults, declared once with `operators!`. `name: type = default` is an argument, `name: type => default` one supported only at its default, `&name` the other object. Callers find it by path (`ops::find(ops::TABLE, "mesh.inset")`) and pass arguments by name; an application adds its own `Table` with the same macro and owns the C ABI.
@@ -144,5 +145,6 @@ indexed/{offset,cut,merge,bevel,bmesh,...}.rs    kernels: IndexedMesh -> Sourced
 - `IndexedMesh` holds explicit edge and corner tables, vertex, edge and face selection, and every attribute with its Blender domain and type. A kernel returns a `Sourced` mesh whose weighted sources carry every attribute (floats in f32, integers round half to even, booleans any source).
 - Semantics follow Blender's C sources: element order, float32 arithmetic term for term, selection flushing, edit-mode write-back. What an operator does not handle is an error starting `unsupported: `; never repair or clamp silently. What a kernel refuses is written at the kernel.
 - To add one: check `cut`, `merge`, `subset`, `offset`, `transform` for a kernel that does it with another argument; write a kernel only when none does.
+- `nodes` evaluates a procfunc node graph as Blender's Geometry Nodes: a geometry node runs once its geometry is concrete, a field in float32 on the points that consume it; a node or mode it does not hold is `Unsupported` naming its kind. Every host calls this one evaluator (Cities: its interpreter and `store_nodes`); cases are Blender dumps (`forma_cities` `tests/gn_nodes.rs`).
 - `indexed::run(name, args)` answers queries over arrays (`nearest_surface`, `ray_cast`, `ray_first_hits`, `component_labels`, `transform_apply`), JSON or the binary `FMB1` transport (`Packed`, `Unpacked`).
 - Check: `cargo test --release -p sculta-core --test indexed_contracts` (bounds and topology contracts, not vertex coordinates).
