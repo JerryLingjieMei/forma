@@ -17,6 +17,7 @@ pub mod bmesh;
 pub mod components;
 pub mod compose;
 pub mod connect;
+pub mod csg;
 pub mod cube_uv;
 pub mod cut;
 pub mod dag;

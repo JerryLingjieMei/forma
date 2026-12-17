@@ -991,9 +991,17 @@ fn inset_region(mesh: &IndexedMesh, selected: &[bool], o: Inset) -> Result<Sourc
         used[e] = true;
     }
     let edges: Vec<bool> = (0..used.len()).map(|e| used[e] || (e < ne && users[e].is_empty())).collect();
+    let inset_edge_verts: Vec<[usize; 2]> = (0..ne)
+        .filter_map(|e| {
+            let c = inset_corner[e]?;
+            let n = next(c);
+            let (va, vb) = (corner_vertex[c], corner_vertex[n]);
+            Some(if mesh.corner_verts[c] == mesh.edges[e][0] { [va, vb] } else { [vb, va] })
+        })
+        .collect();
     let mut out = out.retain(&vec![true; out.mesh.positions.len()], &edges, &vec![true; out.mesh.face_sizes.len()]);
     if o.depth != 0.0 {
-        region_depth(mesh, selected, &mut out, &fan_edges, &moved, o, |e| (normals32[face_of[inset_corner[e].unwrap()]], length(e)), &stale)?;
+        region_depth(mesh, selected, &mut out, &fan_edges, &moved, &inset_edge_verts, o, |e| (normals32[face_of[inset_corner[e].unwrap()]], length(e)), &stale)?;
     }
     Ok(out)
 }
@@ -1002,9 +1010,9 @@ fn inset_region(mesh: &IndexedMesh, selected: &[bool], o: Inset) -> Result<Sourc
 /// along its normal in float32: a split copy's is the sum of its inset edges' face normals, any
 /// other the mesh's vertex normal. `even` scales by Blender's shell factor
 /// (`BM_vert_calc_shell_factor`, against the stale face normals `stale`), `relative` by the mean
-/// length of the vertex's inset edges (a region vertex on none is refused: Blender averages those
-/// from their neighbours in an order only BMesh's edge lists fix).
-fn region_depth(mesh: &IndexedMesh, selected: &[bool], out: &mut Sourced, fan_edges: &HashMap<usize, Vec<usize>>, moved: &HashMap<usize, usize>, o: Inset, edge: impl Fn(usize) -> (F3, f32), stale: &[F3]) -> Result<(), String> {
+/// length of the vertex's inset edges (propagated inward across region edges from `inset_edge_verts`
+/// via Blender's `bm_edge_info_average_length_fallback` for interior vertices).
+fn region_depth(mesh: &IndexedMesh, selected: &[bool], out: &mut Sourced, fan_edges: &HashMap<usize, Vec<usize>>, moved: &HashMap<usize, usize>, inset_edge_verts: &[[usize; 2]], o: Inset, edge: impl Fn(usize) -> (F3, f32), stale: &[F3]) -> Result<(), String> {
     let ranges = out.mesh.faces();
     let region: Vec<usize> = (0..selected.len()).filter(|&f| selected[f]).collect();
     let corners: Vec<(usize, usize)> = {
@@ -1033,7 +1041,62 @@ fn region_depth(mesh: &IndexedMesh, selected: &[bool], out: &mut Sourced, fan_ed
         normal.entry(v).or_insert_with(|| original[v]);
     }
     if o.relative && members.iter().any(|v| !lengths.contains_key(v)) {
-        return Err("unsupported: inset relative offset with depth over region vertices on no inset edge".into());
+        // Blender's `bm_edge_info_average_length_fallback` (`bmo_inset.cc`): wave-propagate
+        // inset-edge lengths from tagged boundary vertices inward across region edges.
+        let nv_out = out.mesh.positions.len();
+        let mut is_member = vec![false; nv_out];
+        for &v in &members {
+            is_member[v] = true;
+        }
+        let mut region_edge = vec![false; out.mesh.edges.len()];
+        for &f in &region {
+            for c in ranges[f].clone() {
+                region_edge[out.mesh.corner_edges[c]] = true;
+            }
+        }
+        let mut region_adj: Vec<Vec<usize>> = vec![Vec::new(); nv_out];
+        for (e, &[a, b]) in out.mesh.edges.iter().enumerate() {
+            if region_edge[e] && is_member[a] && is_member[b] {
+                region_adj[a].push(b);
+                region_adj[b].push(a);
+            }
+        }
+        let mut length_accum = vec![0.0f32; nv_out];
+        let mut count = vec![0i32; nv_out];
+        let mut vert_stack: Vec<usize> = Vec::with_capacity(members.len());
+        for &[a, b] in inset_edge_verts {
+            for v in [a, b] {
+                if is_member[v] && count[v] == 0 {
+                    if let Some(&len) = lengths.get(&v) {
+                        vert_stack.push(v);
+                        count[v] = 1;
+                        length_accum[v] = len;
+                    }
+                }
+            }
+        }
+        while !vert_stack.is_empty() {
+            let mut stack_index = vert_stack.len();
+            while stack_index > 0 {
+                stack_index -= 1;
+                let v = vert_stack.swap_remove(stack_index);
+                let avg = length_accum[v] / count[v] as f32;
+                length_accum[v] = avg;
+                count[v] = -1;
+                for &v_other in &region_adj[v] {
+                    if count[v_other] >= 0 {
+                        if count[v_other] == 0 {
+                            vert_stack.push(v_other);
+                        }
+                        count[v_other] += 1;
+                        length_accum[v_other] += avg;
+                    }
+                }
+            }
+        }
+        for &v in &members {
+            lengths.entry(v).or_insert_with(|| if count[v] == -1 { length_accum[v] } else { 1.0 });
+        }
     }
     let mut corners_of: HashMap<usize, Vec<usize>> = HashMap::new();
     for (c, &v) in out.mesh.corner_verts.iter().enumerate() {

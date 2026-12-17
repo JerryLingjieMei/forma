@@ -589,3 +589,96 @@ fn compose_assemble_filter_and_partition_contracts() {
     let kept = compose::filter_elements(&tagged, &ElementFilter { domain: FilterDomain::Point, source: FilterSource::Attr("drop"), invert: true, skip_select: false }).unwrap();
     assert_eq!((kept.positions.len(), kept.face_sizes.len()), (4, 1));
 }
+
+#[test]
+fn csg_boolean_union_difference_intersect_and_multi_shell_contracts() {
+    use sculta_core::indexed::csg::{self, BoolOp, CsgOperand};
+    use sculta_core::indexed::dag::{DagBooleanTool, DagStep, MeshDag};
+    use sculta_core::indexed::ops::IDENTITY;
+    use sculta_core::indexed::{compose, Attribute, IndexedMesh, Values};
+
+    let mut a = unit_cube();
+    a.attributes.push(Attribute { name: "material_index".into(), domain: "FACE".into(), data_type: "INT".into(), width: 1, values: Values::Int(vec![0; 6]) });
+    a.attributes.push(Attribute { name: "UVMap".into(), domain: "CORNER".into(), data_type: "FLOAT2".into(), width: 2, values: Values::Float(vec![0.5; a.corner_verts.len() * 2]) });
+    let mut b = unit_cube();
+    b.attributes.push(Attribute { name: "material_index".into(), domain: "FACE".into(), data_type: "INT".into(), width: 1, values: Values::Int(vec![0; 6]) });
+
+    let shift_x = |dx: f64| [[1.0, 0.0, 0.0, dx], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+
+    // Union of [0,1]^3 and [0.5,1.5] x [0,1]^2 has bounds [0,1.5] x [0,1] x [0,1] and both materials.
+    let uni = csg::boolean_meshes(
+        &CsgOperand { mesh: &a, matrix: IDENTITY, material_map: &[0] },
+        &[CsgOperand { mesh: &b, matrix: shift_x(0.5), material_map: &[1] }],
+        BoolOp::Union,
+        false,
+    )
+    .unwrap();
+    let (lo, hi) = bounds(&uni);
+    assert!((lo[0] - 0.0).abs() < 1e-5 && (hi[0] - 1.5).abs() < 1e-5 && (hi[2] - 1.0).abs() < 1e-5, "{lo:?} {hi:?}");
+    let Values::Int(mats) = &uni.attributes.iter().find(|x| x.name == "material_index").unwrap().values else { panic!("material_index") };
+    assert!(mats.contains(&0) && mats.contains(&1));
+    assert!(uni.attributes.iter().any(|x| x.name == "UVMap"));
+
+    // Difference [0,1]^3 \ [0.5,1.5] x [0,1]^2 has bounds [0,0.5] x [0,1] x [0,1].
+    let diff = csg::boolean_meshes(
+        &CsgOperand { mesh: &a, matrix: IDENTITY, material_map: &[] },
+        &[CsgOperand { mesh: &b, matrix: shift_x(0.5), material_map: &[1] }],
+        BoolOp::Difference,
+        false,
+    )
+    .unwrap();
+    let (lo, hi) = bounds(&diff);
+    assert!((lo[0] - 0.0).abs() < 1e-5 && (hi[0] - 0.5).abs() < 1e-5, "{lo:?} {hi:?}");
+
+    // Intersect through MeshDag::Boolean with two shifted cubes -> [0.5, 0.75] in X.
+    let mut dag = MeshDag::new();
+    let na = dag.push(DagStep::Literal(a.clone()));
+    let nb = dag.push(DagStep::Literal(b.clone()));
+    let inter = dag.push(DagStep::Boolean {
+        subject: na,
+        subject_matrix: IDENTITY,
+        subject_material_map: vec![0],
+        tools: vec![
+            DagBooleanTool { input: nb, matrix: shift_x(0.5), material_map: vec![1] },
+            DagBooleanTool { input: nb, matrix: shift_x(-0.25), material_map: vec![2] },
+        ],
+        op: BoolOp::Intersect,
+        self_intersect: false,
+    });
+    let out = dag.eval().unwrap();
+    let (lo, hi) = bounds(&out[inter]);
+    assert!((lo[0] - 0.5).abs() < 1e-5 && (hi[0] - 0.75).abs() < 1e-5, "{lo:?} {hi:?}");
+
+    // Multi-shell cutter (two disjoint bores in one mesh, like scupper mouths) cuts both bores cleanly.
+    let bore = IndexedMesh::from_topology(
+        &[
+            [0.0, -0.5, 0.25], [0.2, -0.5, 0.25], [0.2, 1.5, 0.25], [0.0, 1.5, 0.25],
+            [0.0, -0.5, 0.75], [0.2, -0.5, 0.75], [0.2, 1.5, 0.75], [0.0, 1.5, 0.75],
+        ],
+        vec![],
+        &[0, 3, 2, 1, 4, 5, 6, 7, 0, 1, 5, 4, 2, 3, 7, 6, 0, 4, 7, 3, 1, 2, 6, 5],
+        &[4; 6],
+    )
+    .unwrap();
+    let multi_bore = compose::assemble(
+        &[compose::AssemblySource {
+            mesh: &bore,
+            transforms: &[
+                [1.0, 0.0, 0.0, 0.15, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0, 0.65, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            ],
+            material_map: &[],
+        }],
+        compose::AssemblyOptions::default(),
+    )
+    .unwrap();
+    let punched = csg::boolean_meshes(
+        &CsgOperand { mesh: &a, matrix: IDENTITY, material_map: &[] },
+        &[CsgOperand { mesh: &multi_bore, matrix: IDENTITY, material_map: &[] }],
+        BoolOp::Difference,
+        true,
+    )
+    .unwrap();
+    let (lo, hi) = bounds(&punched);
+    assert!((lo[0] - 0.0).abs() < 1e-5 && (hi[0] - 1.0).abs() < 1e-5 && punched.face_sizes.len() > 12);
+}

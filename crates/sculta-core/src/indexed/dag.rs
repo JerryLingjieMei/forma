@@ -12,7 +12,8 @@
 use super::compose::{
     self, AssemblyOptions, AssemblySource, AttrEdit, ElementFilter, FilterDomain, FilterSource, MeshPartition, SpatialTransform, TopologyOrder,
 };
-use super::ops::{self, Arguments, Matrix, Object, Operator, Returned};
+use super::csg::{self, BoolOp, CsgOperand};
+use super::ops::{self, Arguments, Matrix, Object, Operator, Returned, IDENTITY};
 use super::transform::Placement;
 use super::vault::{self, SlotId};
 use super::{mesh_arg, metrics, sample, IndexedMesh, Packed, Unpacked, Values};
@@ -30,6 +31,14 @@ pub type DagRef = usize;
 pub struct DagAssemblyPart {
     pub input: DagRef,
     pub transforms: Vec<[f32; 12]>,
+    pub material_map: Vec<i32>,
+}
+
+/// One tool operand of [`DagStep::Boolean`]: a DAG mesh, its 3x4 world transform, and optional
+/// material-slot remap table.
+pub struct DagBooleanTool {
+    pub input: DagRef,
+    pub matrix: Matrix,
     pub material_map: Vec<i32>,
 }
 
@@ -78,6 +87,15 @@ pub enum DagStep<E = ()> {
         parts: Vec<DagAssemblyPart>,
         options: AssemblyOptions,
     },
+    /// Solid CSG boolean (`Union`, `Difference`, `Intersect`) on `subject` against 1+ `tools`.
+    Boolean {
+        subject: DagRef,
+        subject_matrix: Matrix,
+        subject_material_map: Vec<i32>,
+        tools: Vec<DagBooleanTool>,
+        op: BoolOp,
+        self_intersect: bool,
+    },
     /// Application-defined custom DAG step.
     Extend {
         deps: Vec<DagRef>,
@@ -96,6 +114,12 @@ impl<E> DagStep<E> {
             DagStep::Assemble { parts, .. } => {
                 for part in parts {
                     f(part.input);
+                }
+            }
+            DagStep::Boolean { subject, tools, .. } => {
+                f(*subject);
+                for tool in tools {
+                    f(tool.input);
                 }
             }
             DagStep::Extend { deps, .. } => {
@@ -301,6 +325,15 @@ where
                 .map(|(part, arc)| AssemblySource { mesh: arc, transforms: &part.transforms, material_map: &part.material_map })
                 .collect();
             Ok(Arc::new(compose::assemble(&sources, options)?))
+        }
+        DagStep::Boolean { subject_matrix, subject_material_map, tools, op, self_intersect, .. } => {
+            let subj_op = CsgOperand { mesh: &inputs[0], matrix: subject_matrix, material_map: &subject_material_map };
+            let tool_ops: Vec<CsgOperand<'_>> = tools
+                .iter()
+                .zip(&inputs[1..])
+                .map(|(tool, arc)| CsgOperand { mesh: arc, matrix: tool.matrix, material_map: &tool.material_map })
+                .collect();
+            Ok(Arc::new(csg::boolean_meshes(&subj_op, &tool_ops, op, self_intersect)?))
         }
         DagStep::Extend { op, .. } => eval_ext(op, inputs),
     }
@@ -525,6 +558,39 @@ fn parse_step<E: DagExtension>(spec: &Value, packed: &Unpacked, ext: &E) -> Resu
                 flip_mirrored_winding: spec.get("flip_mirrored_winding").and_then(Value::as_bool).unwrap_or(true),
             };
             Ok(DagStep::Assemble { parts, options })
+        }
+        "boolean" => {
+            let subject = idx("subject")?;
+            let subject_matrix: Matrix = match spec.get("subject_matrix") {
+                Some(v) if !v.is_null() => packed.take(op, v)?,
+                _ => IDENTITY,
+            };
+            let subject_material_map: Vec<i32> = match spec.get("subject_material_map") {
+                Some(v) if !v.is_null() => packed.take(op, v)?,
+                _ => Vec::new(),
+            };
+            let raw_tools = spec.get("tools").and_then(Value::as_array).ok_or("boolean missing tools")?;
+            let mut tools = Vec::with_capacity(raw_tools.len());
+            for item in raw_tools {
+                let input = item.get("input").and_then(Value::as_u64).ok_or("boolean tool missing input")? as usize;
+                let matrix: Matrix = match item.get("matrix") {
+                    Some(v) if !v.is_null() => packed.take(op, v)?,
+                    _ => IDENTITY,
+                };
+                let material_map: Vec<i32> = match item.get("material_map") {
+                    Some(v) if !v.is_null() => packed.take(op, v)?,
+                    _ => Vec::new(),
+                };
+                tools.push(DagBooleanTool { input, matrix, material_map });
+            }
+            let bool_op = match spec.get("operation").and_then(Value::as_str).ok_or("boolean missing operation")? {
+                "UNION" => BoolOp::Union,
+                "DIFFERENCE" => BoolOp::Difference,
+                "INTERSECT" => BoolOp::Intersect,
+                other => return Err(format!("unknown boolean operation {other}")),
+            };
+            let self_intersect = spec.get("self_intersect").and_then(Value::as_bool).unwrap_or(false);
+            Ok(DagStep::Boolean { subject, subject_matrix, subject_material_map, tools, op: bool_op, self_intersect })
         }
         other => ext.parse_step(other, spec, packed),
     }
@@ -781,17 +847,19 @@ pub fn eval_wire<E: DagExtension>(args: &Value, packed: &Unpacked, ext: &E) -> R
                     nodes::In::Value(nodes::Const::Geometry(g)) => nodes::mesh::finished(&g).map_err(|e| e.to_string())?,
                     _ => return Err("unsupported: a graph whose output is not geometry".into()),
                 };
-                let nodes::Geometry::Mesh(m) = geometry else {
-                    return Err("unsupported: to_mesh_object of a geometry with no mesh".into());
-                };
-                if m.mesh.positions.is_empty() {
-                    return Err("unsupported: to_mesh_object of an empty mesh (Blender answers its empty-result mode)".into());
+                match geometry {
+                    nodes::Geometry::Mesh(m) if !m.mesh.positions.is_empty() => {
+                        let mesh = compose::stored(nodes::mesh::baked(&m));
+                        mesh.validate()?;
+                        let pos = ctx.stage(mesh);
+                        ctx.put_slot("result", pos);
+                        ctx.fields.insert("empty".into(), json!(false));
+                        ctx.fields.insert("materials".into(), json!(m.materials));
+                    }
+                    _ => {
+                        ctx.fields.insert("empty".into(), json!(true));
+                    }
                 }
-                let mesh = compose::stored(nodes::mesh::baked(&m));
-                mesh.validate()?;
-                let pos = ctx.stage(mesh);
-                ctx.put_slot("result", pos);
-                ctx.fields.insert("materials".into(), json!(m.materials));
             }
             other => ext.query(other, &mut ctx)?,
         }
