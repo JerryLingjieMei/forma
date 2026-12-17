@@ -15,13 +15,16 @@ pub mod bridge;
 pub mod bullet;
 pub mod bmesh;
 pub mod components;
+pub mod compose;
 pub mod connect;
 pub mod cube_uv;
 pub mod cut;
+pub mod dag;
 pub mod decimate;
 pub mod heap;
 pub mod hull;
 pub mod merge;
+pub mod metrics;
 pub mod normals;
 pub mod offset;
 pub mod ops;
@@ -35,8 +38,9 @@ pub mod smooth;
 pub mod spin;
 pub mod subset;
 pub mod subsurf;
-pub mod wirefill;
 pub mod transform;
+pub mod vault;
+pub mod wirefill;
 
 /// The weighted input elements one result element comes from.
 pub type Row = smallvec::SmallVec<[(usize, f64); 4]>;
@@ -1202,6 +1206,8 @@ pub fn run(op: &str, input: &[u8]) -> Result<Vec<u8>, String> {
             out.indices("labels".into(), 1, components::component_labels(&p.0, p.1)?.into_iter());
             Ok(out.finish(serde_json::Map::new()))
         }
+        "dag_eval" => dag::run(args, packed),
+        "vault_put" | "vault_get" | "vault_drop" => vault::run(op, args, packed),
         _ => Err(format!("unknown Forma operation {op}")),
     }
 }

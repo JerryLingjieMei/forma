@@ -137,6 +137,7 @@ indexed/ops/mesh.rs         pf.ops.mesh: inset, bisect, extrude_faces, ...      
 indexed/ops/modifier.rs     pf.ops.modifier: solidify, array, skin, ...         its arguments, defaults,
 indexed/ops/{object,uv,attr,geo,bmesh}.rs                                       refusals and call order
 indexed/{offset,cut,merge,bevel,bmesh,...}.rs    kernels: IndexedMesh -> Sourced
+indexed/{metrics,compose,vault,dag}.rs           polygon metrics, direct composition (`assemble`/`transform_mesh`/`edit_attributes`/`filter_elements`/`partition_mesh`/`reorder_topology`), resident vault (`SlotId`), lazy `MeshDag` (`dag_eval`)
 nodes/mod.rs                Geometry Nodes: Node graphs, Eval (geometry nodes), field.rs (fields), wire.rs (JSON)
 ```
 
@@ -145,6 +146,7 @@ nodes/mod.rs                Geometry Nodes: Node graphs, Eval (geometry nodes), 
 - `IndexedMesh` holds explicit edge and corner tables, vertex, edge and face selection, and every attribute with its Blender domain and type. A kernel returns a `Sourced` mesh whose weighted sources carry every attribute (floats in f32, integers round half to even, booleans any source).
 - Semantics follow Blender's C sources: element order, float32 arithmetic term for term, selection flushing, edit-mode write-back. What an operator does not handle is an error starting `unsupported: `; never repair or clamp silently. What a kernel refuses is written at the kernel.
 - To add one: check `cut`, `merge`, `subset`, `offset`, `transform` for a kernel that does it with another argument; write a kernel only when none does.
-- `nodes` evaluates a procfunc node graph as Blender's Geometry Nodes: a geometry node runs once its geometry is concrete, a field in float32 on the points that consume it; a node or mode it does not hold is `Unsupported` naming its kind. Every host calls this one evaluator (Cities: its interpreter and `store_nodes`); cases are Blender dumps (`forma_cities` `tests/gn_nodes.rs`).
-- `indexed::run(name, args)` answers queries over arrays (`nearest_surface`, `ray_cast`, `ray_first_hits`, `component_labels`, `transform_apply`), JSON or the binary `FMB1` transport (`Packed`, `Unpacked`).
+- `nodes` evaluates a procfunc node graph as Blender's Geometry Nodes: a geometry node runs once its geometry is concrete, a field in float32 on the points that consume it; a node or mode it does not hold is `Unsupported` naming its kind. Every host calls this one evaluator (Cities: its interpreter and `dag_eval`); cases are Blender dumps (`forma_cities` `tests/gn_nodes.rs`).
+- `indexed::dag` (`MeshDag`, `DagStep`) evaluates a lazy DAG of pure `indexed::compose` ops over immutable `indexed::vault` slots (`Arc<IndexedMesh>`) with Rayon wave parallelism and transactional commit (`dag_eval`); an application extends it via `DagExtension`.
+- `indexed::run(name, args)` answers array queries (`nearest_surface`, `ray_cast`, `ray_first_hits`, `component_labels`, `transform_apply`), `dag_eval` and `vault_{put,get,drop}`, JSON or binary `FMB1` (`Packed`, `Unpacked`).
 - Check: `cargo test --release -p sculta-core --test indexed_contracts` (bounds and topology contracts, not vertex coordinates).

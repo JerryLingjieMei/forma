@@ -448,3 +448,144 @@ fn weld_splits_pinched_faces_into_simple_cycles() {
     assert_valid(&out, false);
     assert_eq!((out.mesh.positions.len(), out.mesh.edges.len(), out.mesh.face_sizes.len()), (5, 6, 2));
 }
+
+#[test]
+fn dag_lazy_composition_parallel_wave_and_transactional_wire() {
+    use sculta_core::indexed::compose::{AssemblyOptions, AttrEdit, SpatialTransform, IDENTITY_F32};
+    use sculta_core::indexed::dag::{DagAssemblyPart, DagStep, MeshDag};
+    use sculta_core::indexed::{metrics, run, vault, IndexedMesh, Values};
+    use serde_json::{json, Value};
+
+    // 1. Lazy MeshDag with branching, copy-on-write, Placement + Affine transforms, batched EditAttrs, Assemble, and single-pass FaceMetrics.
+    let mut dag = MeshDag::new();
+    let base = dag.push(DagStep::FromTopology {
+        positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 2.0], [0.0, 0.0, 2.0]],
+        corner_verts: vec![0, 1, 2, 3],
+        face_sizes: vec![4],
+        edges: vec![],
+    });
+    let placement_a = ([3.0, 0.0, 0.0], [0.0; 3], 1, [0.0; 3], [0.0; 3], [1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [1.0; 3], [1.0; 3]);
+    let branch_a = dag.push(DagStep::Transform {
+        input: base,
+        transform: SpatialTransform::Placement { placement: placement_a, location: true, rotation: false, scale: false },
+    });
+    let tagged_a = dag.push(DagStep::EditAttrs {
+        input: branch_a,
+        edits: vec![
+            AttrEdit::Write { name: "tag".into(), domain: "FACE".into(), data_type: "INT".into(), values: Values::Int(vec![7]) },
+            AttrEdit::Fill { name: "temp".into(), domain: "FACE".into(), data_type: "INT".into(), width: 1, mask: None, value: 1.0 },
+            AttrEdit::Remove { names: vec!["temp".into()] },
+        ],
+    });
+    let branch_b = dag.push(DagStep::Transform {
+        input: base,
+        transform: SpatialTransform::Affine {
+            matrix: [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+            flip_mirrored_winding: true,
+        },
+    });
+    let assembled = dag.push(DagStep::Assemble {
+        parts: vec![
+            DagAssemblyPart { input: tagged_a, transforms: vec![IDENTITY_F32], material_map: vec![0] },
+            DagAssemblyPart { input: branch_b, transforms: vec![IDENTITY_F32], material_map: vec![1] },
+        ],
+        options: AssemblyOptions::default(),
+    });
+    let out = dag.eval().unwrap();
+    assert_eq!(out[base].positions[0], [0.0, 0.0, 0.0]);
+    assert_eq!(out[branch_a].positions[0], [3.0, 0.0, 0.0]);
+    assert_eq!(out[branch_b].positions[1], [-1.0, 0.0, 0.0]);
+    assert_eq!((out[assembled].positions.len(), out[assembled].face_sizes.len()), (8, 2));
+    assert!(out[assembled].attributes.iter().any(|a| a.name == "tag"));
+    assert!(!out[assembled].attributes.iter().any(|a| a.name == "temp"));
+    let fm = metrics::measure_faces(&out[assembled]);
+    assert_eq!(fm.normals, metrics::normals(&out[assembled]));
+    assert_eq!(fm.centers, metrics::centers(&out[assembled]));
+    assert_eq!(fm.areas, metrics::areas(&out[assembled]));
+    assert_eq!(fm.areas, vec![2.0, 2.0]);
+    assert!((metrics::normals(&out[base])[0][1] + 1.0).abs() < 1e-6);
+
+    // 2. Parallel wave (>= 64 independent leaves) produces deterministic assembled bounds and counts.
+    let mut wide = MeshDag::new();
+    let mut parts = Vec::new();
+    for i in 0..72 {
+        let x0 = i as f64 * 2.0;
+        let leaf = wide.push(DagStep::FromTopology {
+            positions: vec![[x0, 0.0, 0.0], [x0 + 1.0, 0.0, 0.0], [x0 + 1.0, 1.0, 0.0], [x0, 1.0, 0.0]],
+            corner_verts: vec![0, 1, 2, 3],
+            face_sizes: vec![4],
+            edges: vec![],
+        });
+        parts.push(DagAssemblyPart { input: leaf, transforms: vec![IDENTITY_F32], material_map: vec![0] });
+    }
+    let merged = wide.push(DagStep::Assemble { parts, options: AssemblyOptions::default() });
+    let wide_out = wide.eval().unwrap();
+    assert_eq!((wide_out[merged].positions.len(), wide_out[merged].face_sizes.len()), (72 * 4, 72));
+    let (lo, hi) = bounds(&wide_out[merged]);
+    assert!((lo[0] - 0.0).abs() < 1e-6 && (hi[0] - 143.0).abs() < 1e-6);
+
+    // 3. Wire `dag_eval` through `indexed::run` is transactional on refusal: drops do not fire on error.
+    let id_mat = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+    let quad = IndexedMesh::from_topology(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]], vec![], &[0, 1, 2, 3], &[4]).unwrap();
+    let slot = vault::open(quad);
+    let bad = json!([
+        [{"op": "vault", "handle": slot}],
+        [0],
+        {"op": "operate", "object": [{"graph_node": 0}, id_mat, [true, false, false], -1], "steps": [{"operator": "mesh.does_not_exist", "arguments": {}}]},
+        [slot]
+    ]);
+    let err = run("dag_eval", bad.to_string().as_bytes()).unwrap_err();
+    assert!(err.starts_with("unsupported: "), "{err}");
+    assert!(vault::get(slot).is_ok(), "refused dag_eval must not drop vault slots");
+
+    // 4. Wire `dag_eval` commits and drops cleanly on success.
+    let ok_req = json!([[{"op": "vault", "handle": slot}], [], {"op": "counts", "node": 0}, [slot]]);
+    let ok_ans: Value = serde_json::from_slice(&run("dag_eval", ok_req.to_string().as_bytes()).unwrap()).unwrap();
+    assert_eq!(ok_ans["counts"], json!([4, 4, 1, 4]));
+    assert!(vault::get(slot).is_err(), "committed drop must remove slot");
+}
+
+#[test]
+fn compose_assemble_filter_and_partition_contracts() {
+    use sculta_core::indexed::compose::{
+        self, AssemblyOptions, AssemblySource, AttrEdit, ElementFilter, FilterDomain, FilterSource, MeshPartition,
+    };
+    use sculta_core::indexed::{metrics, IndexedMesh, Values};
+
+    let quad = IndexedMesh::from_topology(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]], vec![], &[0, 1, 2, 3], &[4]).unwrap();
+    let transforms = [
+        [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        [-1.0, 0.0, 0.0, 5.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+    ];
+    let tiled = compose::assemble(
+        &[AssemblySource { mesh: &quad, transforms: &transforms, material_map: &[] }],
+        AssemblyOptions { preserve_internal_attrs: false, flip_mirrored_winding: true },
+    )
+    .unwrap();
+    assert_eq!((tiled.positions.len(), tiled.face_sizes.len()), (8, 2));
+    // Mirrored copy flips winding so its normal stays +Z rather than inverting to -Z.
+    let normals = metrics::normals(&tiled);
+    assert!(normals[0][2] > 0.99 && normals[1][2] > 0.99, "{normals:?}");
+
+    // Partition by FaceLabels and by ConnectedComponents.
+    let by_label = compose::partition_mesh(&tiled, &MeshPartition::FaceLabels { labels: &[10, 20], groups: &[10, 99, 20], skip_select: true }).unwrap();
+    assert!(by_label[0].is_some() && by_label[1].is_none() && by_label[2].is_some());
+    assert_eq!(by_label[0].as_ref().unwrap().positions.len(), 4);
+
+    let by_comp = compose::partition_mesh(&tiled, &MeshPartition::ConnectedComponents { skip_select: false }).unwrap();
+    assert_eq!(by_comp.len(), 2);
+    assert!(by_comp.iter().all(|p| p.as_ref().unwrap().positions.len() == 4));
+
+    // Filter FACE domain directly by explicit mask and POINT domain by inverted attribute.
+    let face0 = compose::filter_elements(&tiled, &ElementFilter { domain: FilterDomain::Face, source: FilterSource::Mask(&[true, false]), invert: false, skip_select: true }).unwrap();
+    assert_eq!((face0.positions.len(), face0.face_sizes.len()), (4, 1));
+
+    let mut tagged = tiled;
+    compose::edit_attributes(
+        &mut tagged,
+        &[AttrEdit::Write { name: "drop".into(), domain: "POINT".into(), data_type: "BOOLEAN".into(), values: Values::Bool(vec![false, false, false, false, true, true, true, true]) }],
+    )
+    .unwrap();
+    let kept = compose::filter_elements(&tagged, &ElementFilter { domain: FilterDomain::Point, source: FilterSource::Attr("drop"), invert: true, skip_select: false }).unwrap();
+    assert_eq!((kept.positions.len(), kept.face_sizes.len()), (4, 1));
+}
