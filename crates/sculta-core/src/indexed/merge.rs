@@ -848,7 +848,10 @@ pub fn unsubdivide(mesh: &IndexedMesh, selected: &[bool], iterations: usize) -> 
     }
     faces.retain(|(_, ring)| !ring.is_empty());
     let mut out = emit(mesh, &faces, &edge_rows, &wires);
-    out.select_faces(vec![false; out.mesh.face_sizes.len()]);
+    let verts: Vec<bool> = (0..out.mesh.positions.len()).map(|v| out.vertex.entries(v).any(|(s, _)| selected[s])).collect();
+    let edges: Vec<bool> = out.mesh.edges.iter().map(|&[a, b]| verts[a] && verts[b]).collect();
+    let face_sel: Vec<bool> = out.mesh.faces().into_iter().map(|r| r.into_iter().all(|c| verts[out.mesh.corner_verts[c]])).collect();
+    out.select = [Some(verts), Some(edges), Some(face_sel)];
     Ok(out)
 }
 

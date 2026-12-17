@@ -682,3 +682,56 @@ fn csg_boolean_union_difference_intersect_and_multi_shell_contracts() {
     let (lo, hi) = bounds(&punched);
     assert!((lo[0] - 0.0).abs() < 1e-5 && (hi[0] - 1.0).abs() < 1e-5 && punched.face_sizes.len() > 12);
 }
+
+#[test]
+fn dag_vertex_normals_ray_cast_and_unsubdivide_selection_contracts() {
+    use sculta_core::indexed::{merge, run, vault, Unpacked};
+    use serde_json::{json, Value};
+
+    let cube = unit_cube();
+    let slot = vault::open(cube.clone());
+
+    let vn_req = serde_json::to_vec(&json!([
+        [{"op": "vault", "handle": slot}],
+        [],
+        {"op": "vertex_normals", "node": 0}
+    ]))
+    .unwrap();
+    let vn_bytes = run("dag_eval", &vn_req).unwrap();
+    let vn_out = Unpacked::read(&vn_bytes).unwrap();
+    let vn_vals: Vec<[f32; 3]> = vn_out.take("vertex_normals", &json!({"array": "values"})).unwrap();
+    assert_eq!(vn_vals.len(), 8);
+    for chunk in &vn_vals {
+        let len = (chunk[0] * chunk[0] + chunk[1] * chunk[1] + chunk[2] * chunk[2]).sqrt();
+        assert!((len - 1.0).abs() < 1e-5, "{chunk:?}");
+    }
+
+    let hit_req = serde_json::to_vec(&json!([
+        [{"op": "vault", "handle": slot}],
+        [],
+        {"op": "ray_cast", "node": 0, "origin": [0.5, 0.5, 5.0], "direction": [0.0, 0.0, -1.0], "distance": 100.0}
+    ]))
+    .unwrap();
+    let hit_val: Value = serde_json::from_slice(&run("dag_eval", &hit_req).unwrap()).unwrap();
+    assert_eq!(hit_val["hit"], json!(true));
+    assert!((hit_val["location"][2].as_f64().unwrap() - 1.0).abs() < 1e-5, "{hit_val}");
+    assert!(hit_val["face"].as_i64().unwrap() >= 0);
+
+    let miss_req = serde_json::to_vec(&json!([
+        [{"op": "vault", "handle": slot}],
+        [],
+        {"op": "ray_cast", "node": 0, "origin": [10.0, 10.0, 5.0], "direction": [0.0, 0.0, -1.0], "distance": 100.0}
+    ]))
+    .unwrap();
+    let miss_val: Value = serde_json::from_slice(&run("dag_eval", &miss_req).unwrap()).unwrap();
+    assert_eq!(miss_val["hit"], json!(false));
+    assert_eq!(miss_val["face"], json!(-1));
+
+    vault::drop_slots(&[slot]);
+
+    let unsub = merge::unsubdivide(&cube, &vec![true; cube.positions.len()], 1).unwrap();
+    assert_valid(&unsub, true);
+    assert!(unsub.select[0].as_ref().unwrap().iter().all(|&b| b));
+    assert!(unsub.select[1].as_ref().unwrap().iter().all(|&b| b));
+    assert!(unsub.select[2].as_ref().unwrap().iter().all(|&b| b));
+}

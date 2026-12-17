@@ -251,3 +251,8 @@ pub fn areas(mesh: &IndexedMesh) -> Vec<f32> {
     }
     out
 }
+
+/// Each vertex's angle-weighted normal (`Mesh::vert_normals`) in float32.
+pub fn vertex_normals(mesh: &IndexedMesh) -> Vec<F3> {
+    super::offset::mesh_vertex_normals32(mesh)
+}

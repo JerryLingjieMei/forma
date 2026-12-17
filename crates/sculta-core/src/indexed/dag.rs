@@ -16,7 +16,7 @@ use super::csg::{self, BoolOp, CsgOperand};
 use super::ops::{self, Arguments, Matrix, Object, Operator, Returned, IDENTITY};
 use super::transform::Placement;
 use super::vault::{self, SlotId};
-use super::{mesh_arg, metrics, sample, IndexedMesh, Packed, Unpacked, Values};
+use super::{mesh_arg, metrics, ray, sample, IndexedMesh, Packed, Unpacked, Values};
 use crate::nodes;
 use rayon::prelude::*;
 use serde_json::{json, Map, Value};
@@ -786,6 +786,37 @@ pub fn eval_wire<E: DagExtension>(args: &Value, packed: &Unpacked, ext: &E) -> R
                     _ => return Err("faces query reads normal, center, area or all".into()),
                 }
                 *ctx.has_binary = true;
+            }
+            "vertex_normals" => {
+                let m = ctx.node("node")?;
+                let vals: Vec<f32> = metrics::vertex_normals(m).into_iter().flatten().collect();
+                ctx.out.put("values".into(), "<f4", 3, vals.iter().flat_map(|x| x.to_le_bytes()).collect(), 4);
+                *ctx.has_binary = true;
+            }
+            "ray_cast" => {
+                let m = ctx.node("node")?;
+                let origin: [f64; 3] = ctx.packed.take(qop, ctx.query.get("origin").ok_or("ray_cast missing origin")?)?;
+                let direction: [f64; 3] = ctx.packed.take(qop, ctx.query.get("direction").ok_or("ray_cast missing direction")?)?;
+                let distance: f64 = ctx.query.get("distance").and_then(Value::as_f64).unwrap_or(1.70141e38);
+                let hit = if m.face_sizes.is_empty() || direction == [0.0; 3] || distance < 0.0 {
+                    None
+                } else {
+                    ray::first_hits(&m.positions, &m.face_sizes, &m.corner_verts, &[origin], &[direction], &[distance])?.into_iter().next().flatten()
+                };
+                match hit {
+                    Some(h) => {
+                        ctx.fields.insert("hit".into(), json!(true));
+                        ctx.fields.insert("location".into(), json!(h.location));
+                        ctx.fields.insert("normal".into(), json!(h.normal));
+                        ctx.fields.insert("face".into(), json!(h.face as i64));
+                    }
+                    None => {
+                        ctx.fields.insert("hit".into(), json!(false));
+                        ctx.fields.insert("location".into(), json!([0.0f32, 0.0, 0.0]));
+                        ctx.fields.insert("normal".into(), json!([0.0f32, 0.0, 0.0]));
+                        ctx.fields.insert("face".into(), json!(-1i64));
+                    }
+                }
             }
             "partition" => {
                 let m = ctx.node("node")?;
