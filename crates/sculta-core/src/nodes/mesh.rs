@@ -447,14 +447,18 @@ fn instance_on_points(eval: &Eval, node: &Node) -> R<Outputs> {
 }
 
 /// `Realize Instances` of every depth: each instance's geometry carried by its matrix, joined in order.
-pub fn realize(i: &Instances, parent: &Mat, out: &mut Vec<IndexedMesh>) -> R<()> {
+pub fn realize(i: &Instances, parent: &Mat, out: &mut Vec<Rc<Mesh>>) -> R<()> {
     for (h, m) in i.handles.iter().zip(&i.matrices) {
         let m = mat_mul(parent, m);
         match &i.refs[*h] {
             Geometry::Mesh(mesh) => {
                 let mut moved = mesh.mesh.clone();
                 transform_mesh(&mut moved, &m);
-                out.push(moved);
+                out.push(Rc::new(Mesh {
+                    mesh: moved,
+                    matrix: crate::indexed::ops::IDENTITY,
+                    materials: mesh.materials.clone(),
+                }));
             }
             Geometry::Instances(inner) => realize(inner, &m, out)?,
             _ => return unsupported("Realize Instances of a curve or a grid"),
@@ -481,10 +485,7 @@ pub fn realize_geometry(g: &Geometry) -> R<Geometry> {
     let Geometry::Instances(i) = g else { return Ok(g.clone()) };
     let mut parts = vec![];
     realize(i, &IDENTITY_MAT, &mut parts)?;
-    let refs: Vec<&IndexedMesh> = parts.iter().collect();
-    IndexedMesh::joined_all(&refs)
-        .map(|m| Geometry::Mesh(Rc::new(Mesh::new(m))))
-        .map_err(|m| Error::Unsupported(format!("geometry nodes: {m}")))
+    Ok(Geometry::Mesh(Rc::new(joined(&parts)?)))
 }
 
 // ---- Delete Geometry ----------------------------------------------------------------------------
@@ -696,6 +697,71 @@ pub fn normals(m: &IndexedMesh, domain: &str) -> R<field::F> {
         other => return unsupported(format!("GeometryNodeInputNormal on the {other} domain")),
     };
     Ok(field::F { dim: 3, n, d })
+}
+
+/// Blender's `adapt_domain` between the point, edge, face and corner domains of a mesh: values are averaged over the elements
+/// a target element touches (integers rounded, booleans all of them going to a face or edge and any of them going to a point).
+pub fn adapt_domain(m: &IndexedMesh, from: &str, to: &str, f: &field::F, data_type: &str) -> R<field::F> {
+    let from_n = domain_size(m, from);
+    let f = if f.n == 1 && from_n != 1 {
+        field::F { dim: f.dim, n: from_n, d: f.d.iter().cycle().take(f.dim * from_n).copied().collect() }
+    } else {
+        f.clone()
+    };
+    let dim = f.dim;
+    let mut starts = vec![0];
+    for n in &m.face_sizes {
+        starts.push(starts.last().unwrap() + n);
+    }
+    let corners = |face: usize| starts[face]..starts[face + 1];
+    let corner_face: Vec<usize> = (0..m.face_sizes.len()).flat_map(|i| corners(i).map(move |_| i)).collect();
+    // for each target element the source elements it averages
+    let sources: Vec<Vec<usize>> = match (from, to) {
+        ("POINT", "EDGE") => m.edges.iter().map(|e| vec![e[0], e[1]]).collect(),
+        ("POINT", "FACE") => (0..m.face_sizes.len()).map(|i| corners(i).map(|c| m.corner_verts[c]).collect()).collect(),
+        ("POINT", "CORNER") => m.corner_verts.iter().map(|v| vec![*v]).collect(),
+        ("EDGE", "POINT") => {
+            let mut s = vec![vec![]; m.positions.len()];
+            for (i, e) in m.edges.iter().enumerate() {
+                s[e[0]].push(i);
+                s[e[1]].push(i);
+            }
+            s
+        }
+        ("EDGE", "FACE") => (0..m.face_sizes.len()).map(|i| corners(i).map(|c| m.corner_edges[c]).collect()).collect(),
+        ("EDGE", "CORNER") => m.corner_edges.iter().map(|e| vec![*e]).collect(),
+        ("FACE", "POINT") => {
+            let mut s = vec![vec![]; m.positions.len()];
+            for (c, v) in m.corner_verts.iter().enumerate() {
+                s[*v].push(corner_face[c]);
+            }
+            s
+        }
+        ("FACE", "EDGE") => {
+            let mut s = vec![vec![]; m.edges.len()];
+            for (c, e) in m.corner_edges.iter().enumerate() {
+                s[*e].push(corner_face[c]);
+            }
+            s
+        }
+        ("FACE", "CORNER") => corner_face.iter().map(|i| vec![*i]).collect(),
+        _ => return unsupported(format!("adapting a field from the {from} domain to the {to} domain")),
+    };
+    let all = matches!((from, to), ("POINT", "EDGE" | "FACE") | ("EDGE", "FACE"));
+    let mut d = Vec::with_capacity(sources.len() * dim);
+    for s in &sources {
+        for k in 0..dim {
+            let values = s.iter().map(|i| f.at(*i, k));
+            d.push(match data_type {
+                "BOOLEAN" if all => (!s.is_empty() && values.clone().all(|x| x > 0.0)) as u8 as f32,
+                "BOOLEAN" => values.clone().any(|x| x > 0.0) as u8 as f32,
+                _ if s.is_empty() => 0.0,
+                "INT" => (values.sum::<f32>() / s.len() as f32 + 0.5).floor(),
+                _ => values.sum::<f32>() / s.len() as f32,
+            });
+        }
+    }
+    Ok(field::F { dim, n: sources.len(), d })
 }
 
 pub fn domain_size(m: &IndexedMesh, domain: &str) -> usize {

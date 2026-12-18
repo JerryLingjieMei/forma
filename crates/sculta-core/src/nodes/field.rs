@@ -193,17 +193,22 @@ impl<'a> Ctx<'a> {
                     .ok_or_else(|| Error::Type("a named attribute is named by text".into()))?;
                 match self.attrs.iter().find(|a| a.name == name) {
                     None => Ok(vec![("attribute".to_string(), F::scalar(0.0)), ("exists".to_string(), F::scalar(0.0))]),
-                    Some(a) if a.domain != self.domain => unsupported(format!(
-                        "GeometryNodeInputNamedAttribute of a {} attribute in the {} domain",
-                        a.domain, self.domain
-                    )),
+                    Some(a) if a.domain != self.domain && (self.mesh.is_none() || !(a.width == 1 || a.width == 3)) => {
+                        unsupported(format!(
+                            "GeometryNodeInputNamedAttribute of a {} attribute in the {} domain",
+                            a.domain, self.domain
+                        ))
+                    }
                     Some(a) if a.width == 1 || a.width == 3 => {
                         let d: Vec<f32> = match &a.values {
                             Values::Float(v) => v.clone(),
                             Values::Int(v) => v.iter().map(|x| *x as f32).collect(),
                             Values::Bool(v) => v.iter().map(|x| *x as u8 as f32).collect(),
                         };
-                        let read = F { dim: a.width, n: d.len() / a.width, d };
+                        let mut read = F { dim: a.width, n: d.len() / a.width, d };
+                        if let (Some(m), true) = (self.mesh, a.domain != self.domain) {
+                            read = super::mesh::adapt_domain(m, &a.domain, self.domain, &read, &a.data_type)?;
+                        }
                         let read = match node.attr_text("data_type") {
                             Some(t) => convert(&read, &t.to_uppercase())?,
                             None => read,
@@ -319,6 +324,20 @@ impl<'a> Ctx<'a> {
             }
             "GeometryNodeInputIndex" => {
                 one(F { dim: 1, n: self.len(), d: (0..self.len()).map(|i| i as f32).collect() })
+            }
+            "GeometryNodeFieldOnDomain" => {
+                let (Some(m), Some(value)) = (self.mesh, node.input("Value", 0)) else {
+                    return unsupported("GeometryNodeFieldOnDomain outside a mesh");
+                };
+                let source = node.attr_text("domain").unwrap_or_else(|| "POINT".into()).to_uppercase();
+                let data_type = node.attr_text("data_type").unwrap_or_else(|| "FLOAT".into()).to_uppercase();
+                let on = evaluate_on_mesh(self.eval, value, m, &source)?;
+                let on = convert(&on, &data_type)?;
+                one(if source == self.domain {
+                    on
+                } else {
+                    super::mesh::adapt_domain(m, &source, self.domain, &on, &data_type)?
+                })
             }
             "GeometryNodeProximity" => {
                 let target = self.eval.mesh(node, "Geometry")?;
