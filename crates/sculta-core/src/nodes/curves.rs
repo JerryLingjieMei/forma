@@ -43,6 +43,29 @@ pub fn normalize(a: V) -> V {
     }
 }
 
+/// The type of a spline: `Poly`, `Bezier` with vector handles (a polyline through its control points), `Spans` (the order-4 NURBS
+/// in Bezier knot mode that `curve_from_spans` makes, rational, its span ends every third point), `CatmullRom`, and `Nurbs`
+/// (order 4, endpoint knots, or periodic knots when cyclic).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum Kind {
+    #[default]
+    Poly,
+    Bezier,
+    Spans,
+    /// A Bezier-knot NURBS made of Bezier points, `[left, point, right]` each, evaluated from the first point (a NURBS converted from a Bezier or Catmull-Rom spline).
+    Handles,
+    CatmullRom,
+    Nurbs,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 6] = [Kind::Poly, Kind::Bezier, Kind::Spans, Kind::Handles, Kind::CatmullRom, Kind::Nurbs];
+
+    pub fn index(self) -> usize {
+        Kind::ALL.iter().position(|k| *k == self).unwrap_or(0)
+    }
+}
+
 /// Splines in Blender's layout: `offsets` into the control points `pos`/`weight`; a spline is POLY or
 /// an order-4 NURBS in Bezier knot mode with endpoint knots.
 #[derive(Clone, Default)]
@@ -51,7 +74,7 @@ pub struct Curves {
     pub weight: Vec<f32>,
     pub offsets: Vec<usize>,
     pub cyclic: Vec<bool>,
-    pub nurbs: Vec<bool>,
+    pub kind: Vec<Kind>,
     pub resolution: Vec<usize>,
     /// `Set Curve Normal` in Z Up mode (else minimum twist).
     pub z_up: bool,
@@ -88,7 +111,7 @@ impl Curves {
             pos: points,
             offsets: vec![0, n],
             cyclic: vec![cyclic],
-            nurbs: vec![false],
+            kind: vec![Kind::Poly],
             resolution: vec![12],
             z_up: false,
             radius: vec![],
@@ -103,8 +126,13 @@ impl Curves {
         self.pos.extend(points);
         self.offsets.push(self.pos.len());
         self.cyclic.push(cyclic);
-        self.nurbs.push(false);
+        self.kind.push(Kind::Poly);
         self.resolution.push(12);
+    }
+
+    /// Whether any spline is evaluated between its control points (not a polyline).
+    pub fn curved(&self) -> bool {
+        self.kind.iter().any(|k| !matches!(k, Kind::Poly | Kind::Bezier))
     }
 
     pub fn count(&self) -> usize {
@@ -166,7 +194,7 @@ impl Curves {
         self.weight.extend(weights);
         self.offsets.push(self.pos.len());
         self.cyclic.push(closed);
-        self.nurbs.push(!polyline);
+        self.kind.push(if polyline { Kind::Poly } else { Kind::Spans });
         self.resolution.push(12);
     }
 
@@ -175,32 +203,128 @@ impl Curves {
             Evaluated { pos: vec![], offsets: vec![0], cyclic: self.cyclic.clone(), z_up: self.z_up, radius: vec![] };
         for c in 0..self.count() {
             let (a, b) = (self.offsets[c], self.offsets[c + 1]);
-            if !self.nurbs[c] {
-                out.pos.extend_from_slice(&self.pos[a..b]);
-                if !self.radius.is_empty() {
-                    out.radius.extend_from_slice(&self.radius[a..b]);
-                }
-            } else {
-                let (p, w) = (&self.pos[a..b], &self.weight[a..b]);
-                let n = p.len();
-                let spans = if self.cyclic[c] { n / 3 } else { (n - 1) / 3 };
-                let res = self.resolution[c];
-                for s in 0..spans {
-                    let idx = |k: usize| (3 * s + k) % n;
-                    for i in 0..res {
-                        out.pos.push(rational_bezier(
-                            &[0, 1, 2, 3].map(|k| (p[idx(k)], w[idx(k)])),
-                            i as f64 / res as f64,
-                        ));
+            let (p, w) = (&self.pos[a..b], &self.weight[a..b]);
+            let (n, res, cyclic) = (p.len(), self.resolution[c], self.cyclic[c]);
+            match self.kind[c] {
+                Kind::Poly | Kind::Bezier => {
+                    out.pos.extend_from_slice(p);
+                    if !self.radius.is_empty() {
+                        out.radius.extend_from_slice(&self.radius[a..b]);
                     }
                 }
-                if !self.cyclic[c] {
-                    out.pos.push(p[n - 1]);
+                Kind::Spans | Kind::Handles => {
+                    let first = (self.kind[c] == Kind::Handles) as usize;
+                    let spans = if self.kind[c] == Kind::Handles {
+                        if cyclic {
+                            n / 3
+                        } else {
+                            n / 3 - 1
+                        }
+                    } else if cyclic {
+                        n / 3
+                    } else {
+                        (n - 1) / 3
+                    };
+                    for s in 0..spans {
+                        let idx = |k: usize| (3 * s + first + k) % n;
+                        for i in 0..res {
+                            out.pos.push(rational_bezier(
+                                &[0, 1, 2, 3].map(|k| (p[idx(k)], w[idx(k)])),
+                                i as f64 / res as f64,
+                            ));
+                        }
+                    }
+                    if !cyclic {
+                        out.pos.push(p[(3 * spans + first) % n]);
+                    }
                 }
+                Kind::CatmullRom => catmull_rom(p, cyclic, res, &mut out.pos),
+                Kind::Nurbs if n < NURBS_ORDER => out.pos.extend_from_slice(p),
+                Kind::Nurbs => nurbs(p, w, cyclic, res, &mut out.pos),
             }
             out.offsets.push(out.pos.len());
         }
         out
+    }
+}
+
+const NURBS_ORDER: usize = 4;
+
+/// `catmull_rom::interpolate_to_evaluated`: `resolution` points per segment, the open ends repeating their end points.
+fn catmull_rom(p: &[V], cyclic: bool, resolution: usize, out: &mut Vec<V>) {
+    let n = p.len();
+    if n == 1 {
+        out.push(p[0]);
+        return;
+    }
+    let at = |i: isize| -> V {
+        if cyclic {
+            p[i.rem_euclid(n as isize) as usize]
+        } else {
+            p[i.clamp(0, n as isize - 1) as usize]
+        }
+    };
+    for s in 0..if cyclic { n } else { n - 1 } {
+        for j in 0..resolution {
+            let t = j as f32 / resolution as f32;
+            let u = 1.0 - t;
+            let w = [
+                -0.5 * t * u * u,
+                1.0 - 2.5 * t * t + 1.5 * t * t * t,
+                0.5 * t * (1.0 + 4.0 * t - 3.0 * t * t),
+                -0.5 * t * t * u,
+            ];
+            let q: [V; 4] = std::array::from_fn(|k| at(s as isize - 1 + k as isize));
+            out.push([0, 1, 2].map(|d| w[0] * q[0][d] + w[1] * q[1][d] + w[2] * q[2][d] + w[3] * q[3][d]));
+        }
+    }
+    if !cyclic {
+        out.push(p[n - 1]);
+    }
+}
+
+/// Cox-de Boor basis `N_{i,order}(t)` over `knots`; the end of the last interval belongs to it.
+fn basis(i: usize, order: usize, t: f64, knots: &[f64], last: usize) -> f64 {
+    if order == 1 {
+        let inside = knots[i] <= t && t < knots[i + 1];
+        return (inside || (i == last && t == knots[i + 1])) as u8 as f64;
+    }
+    let left = knots[i + order - 1] - knots[i];
+    let right = knots[i + order] - knots[i + 1];
+    let a = if left == 0.0 { 0.0 } else { (t - knots[i]) / left * basis(i, order - 1, t, knots, last) };
+    let b = if right == 0.0 { 0.0 } else { (knots[i + order] - t) / right * basis(i + 1, order - 1, t, knots, last) };
+    a + b
+}
+
+/// An order-4 NURBS: endpoint knots, sampled at `resolution` per segment and the end point, or periodic knots over the
+/// control points continued round when cyclic (`curves::nurbs::interpolate_to_evaluated`).
+fn nurbs(p: &[V], w: &[f32], cyclic: bool, resolution: usize, out: &mut Vec<V>) {
+    let n = p.len();
+    let wrapped = if cyclic { n + NURBS_ORDER - 1 } else { n };
+    let knots: Vec<f64> = if cyclic {
+        (0..wrapped + NURBS_ORDER).map(|i| i as f64).collect()
+    } else {
+        (0..wrapped + NURBS_ORDER)
+            .map(|i| (i.saturating_sub(NURBS_ORDER - 1)).min(n - NURBS_ORDER + 1) as f64)
+            .collect()
+    };
+    let (first, count) = if cyclic {
+        (NURBS_ORDER - 1, resolution * n)
+    } else {
+        (NURBS_ORDER - 1, resolution * (n - NURBS_ORDER + 1) + 1)
+    };
+    let (low, high) = (knots[first], knots[if cyclic { first + n } else { n }]);
+    let steps = if cyclic { count } else { count - 1 };
+    for j in 0..count {
+        let t = low + (high - low) * j as f64 / steps as f64;
+        let (mut acc, mut total) = ([0.0f64; 3], 0.0f64);
+        for i in 0..wrapped {
+            let k = i % n;
+            let weight = basis(i, NURBS_ORDER, t, &knots, wrapped - 1) * w[k] as f64;
+            total += weight;
+            (0..3).for_each(|d| acc[d] += weight * p[k][d] as f64);
+        }
+        out.push([0, 1, 2].map(|d| (acc[d] / total) as f32));
     }
 }
 
@@ -679,6 +803,67 @@ pub(super) fn sample_at_length(lengths: &[f32], at: f32, hint: &mut Hint) -> (us
     (segment, (at - start) * inverse)
 }
 
+/// `Set Spline Type`: every spline as `to`, keeping its control points where Blender does (a polyline from any type; a
+/// Catmull-Rom or NURBS through them) and building the Bezier-knot NURBS a Bezier or Catmull-Rom spline is converted to.
+pub fn convert(c: &Curves, to: Kind) -> Result<Curves, String> {
+    if !c.radius.is_empty() && to != Kind::Poly {
+        return Err("a curve with radius".into());
+    }
+    let mut out = c.clone();
+    out.pos.clear();
+    out.weight.clear();
+    out.offsets = vec![0];
+    out.kind.clear();
+    for s in 0..c.count() {
+        let range = c.offsets[s]..c.offsets[s + 1];
+        let (p, cyclic, kind) = (&c.pos[range.clone()], c.cyclic[s], c.kind[s]);
+        let n = p.len();
+        let (points, weights, made) = match (kind, to) {
+            (k, t) if k == t => (p.to_vec(), c.weight[range].to_vec(), k),
+            (_, Kind::Poly) => (p.to_vec(), vec![1.0; n], Kind::Poly),
+            (Kind::Poly, Kind::Bezier) => (p.to_vec(), vec![1.0; n], Kind::Bezier),
+            (Kind::Poly, Kind::Nurbs) if n < NURBS_ORDER => (p.to_vec(), vec![1.0; n], Kind::Poly),
+            (_, Kind::CatmullRom) => (p.to_vec(), vec![1.0; n], Kind::CatmullRom),
+            (Kind::Poly, Kind::Nurbs) => (p.to_vec(), vec![1.0; n], Kind::Nurbs),
+            (Kind::Bezier | Kind::CatmullRom, Kind::Nurbs) => {
+                let at = |i: isize| -> V {
+                    if cyclic {
+                        p[i.rem_euclid(n as isize) as usize]
+                    } else {
+                        p[i.clamp(0, n as isize - 1) as usize]
+                    }
+                };
+                let mut points = vec![];
+                for i in 0..n as isize {
+                    let (left, right) = if kind == Kind::Bezier {
+                        let (before, after) = (
+                            if i == 0 && !cyclic { sub(mul_s(p[0], 2.0), p[1]) } else { at(i - 1) },
+                            if i as usize == n - 1 && !cyclic {
+                                sub(mul_s(p[n - 1], 2.0), p[n - 2])
+                            } else {
+                                at(i + 1)
+                            },
+                        );
+                        (add(at(i), div_s(sub(before, at(i)), 3.0)), add(at(i), div_s(sub(after, at(i)), 3.0)))
+                    } else {
+                        let h = div_s(sub(at(i + 1), at(i - 1)), 6.0);
+                        (sub(at(i), h), add(at(i), h))
+                    };
+                    points.extend([left, at(i), right]);
+                }
+                let weights = vec![1.0; points.len()];
+                (points, weights, Kind::Handles)
+            }
+            (k, t) => return Err(format!("{k:?} to {t:?}")),
+        };
+        out.pos.extend(points);
+        out.weight.extend(weights);
+        out.offsets.push(out.pos.len());
+        out.kind.push(made);
+    }
+    Ok(out)
+}
+
 /// `Subdivide Curve` of POLY splines: `cuts[i]` points evenly between control point `i` and the next.
 pub fn subdivide(c: &Curves, cuts: &[usize]) -> Curves {
     let mut out = Curves { z_up: c.z_up, ..Default::default() };
@@ -827,7 +1012,7 @@ fn limit_radius(prev: V, p: V, next: V, angles: [f32; 3], radii: [f32; 3]) -> f3
 /// `Fillet Curve` in Poly mode on POLY splines: each point with a radius becomes `count` extra points
 /// along its circular arc; `radius` and `count` are per control point.
 pub fn fillet_poly(c: &Curves, radius: &[f32], counts: &[i32], limit: bool) -> Result<Curves, String> {
-    if c.nurbs.iter().any(|n| *n) {
+    if c.curved() {
         return Err("Fillet Curve of NURBS splines".into());
     }
     let mut out = Curves::default();

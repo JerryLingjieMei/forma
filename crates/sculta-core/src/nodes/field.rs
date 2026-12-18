@@ -875,9 +875,7 @@ impl<'a> Ctx<'a> {
         let part = |k: usize| F { dim: 3, n, d: sampled.iter().flat_map(|s| s.frame[k]).collect() };
         let value = match node.input("Value", 0) {
             None => F::scalar(0.0),
-            Some(_) if curves.nurbs.iter().any(|x| *x) => {
-                return unsupported("GeometryNodeSampleCurve Value on a NURBS spline")
-            }
+            Some(_) if curves.curved() => return unsupported("GeometryNodeSampleCurve Value on a NURBS spline"),
             Some(v) => {
                 let context = super::points::curve_context(&curves);
                 let at = curves.evaluated();

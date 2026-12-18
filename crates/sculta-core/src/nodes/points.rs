@@ -632,7 +632,7 @@ pub fn curve_context(curves: &Curves) -> Vec<Attribute> {
 /// `Set Position` on POLY splines.
 pub fn set_curve_position(eval: &Eval, node: &Node, source: &Curves) -> R<Curves> {
     let mut curves = source.clone();
-    if curves.nurbs.iter().any(|n| *n) {
+    if curves.curved() {
         return unsupported("GeometryNodeSetPosition on a NURBS spline");
     }
     let attrs = curve_context(&curves);

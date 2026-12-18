@@ -19,6 +19,7 @@ pub fn holds(kind: &str) -> bool {
             | "GeometryNodeFilletCurve"
             | "GeometryNodeCurveStar"
             | "GeometryNodeMeshToCurve"
+            | "GeometryNodeCurveSplineType"
             | "GeometryNodeEdgePathsToCurves"
             | "GeometryNodeSubdivideCurve"
             | "GeometryNodeTrimCurve"
@@ -46,8 +47,7 @@ pub fn run(eval: &Eval, node: &Rc<Node>) -> R<Outputs> {
             };
             let scales = match node.input("Scale", 0) {
                 Some(v) if profile.is_some() => {
-                    let context =
-                        if source.nurbs.iter().any(|n| *n) { vec![] } else { super::points::curve_context(&source) };
+                    let context = if source.curved() { vec![] } else { super::points::curve_context(&source) };
                     field::evaluate_on(eval, v, &main.pos, &context, "POINT")?.component(0)
                 }
                 _ => vec![],
@@ -125,9 +125,19 @@ pub fn run(eval: &Eval, node: &Rc<Node>) -> R<Outputs> {
         }
         "GeometryNodeSubdivideCurve" | "GeometryNodeTrimCurve" => {
             let source = eval.curves(node, "Curve")?;
-            if source.nurbs.iter().any(|n| *n) {
-                return unsupported(format!("{} of a NURBS spline", node.kind));
-            }
+            let source =
+                if source.kind.iter().all(|k| *k == curves::Kind::Nurbs) && node.kind == "GeometryNodeTrimCurve" {
+                    let ev = source.evaluated();
+                    let mut poly = Curves::default();
+                    for c in 0..ev.count() {
+                        poly.push_poly(ev.pos[ev.range(c)].to_vec(), ev.cyclic[c]);
+                    }
+                    Rc::new(poly)
+                } else if source.curved() {
+                    return unsupported(format!("{} of a NURBS spline", node.kind));
+                } else {
+                    source
+                };
             let context = super::points::curve_context(&source);
             let at = |name: &str, default: f32| -> R<Vec<f32>> {
                 match node.input(name, 0) {
@@ -186,6 +196,21 @@ pub fn run(eval: &Eval, node: &Rc<Node>) -> R<Outputs> {
             }
             curve(c)
         }
+        "GeometryNodeCurveSplineType" => {
+            if node.input("Selection", 0).is_some() {
+                return unsupported("GeometryNodeCurveSplineType with a selection");
+            }
+            let to = match node.attr_text("spline_type").unwrap_or_else(|| "POLY".into()).to_uppercase().as_str() {
+                "POLY" => curves::Kind::Poly,
+                "BEZIER" => curves::Kind::Bezier,
+                "NURBS" => curves::Kind::Nurbs,
+                "CATMULL_ROM" => curves::Kind::CatmullRom,
+                other => return unsupported(format!("GeometryNodeCurveSplineType {other}")),
+            };
+            let converted = curves::convert(&*eval.curves(node, "Curve")?, to)
+                .map_err(|m| super::Error::Unsupported(format!("GeometryNodeCurveSplineType of {m}")))?;
+            curve(converted)
+        }
         "GeometryNodeCurveQuadraticBezier" => {
             let resolution = (number("Resolution", 16.0)? as usize).max(3);
             let (p1, p2, p3) = (
@@ -203,7 +228,7 @@ pub fn run(eval: &Eval, node: &Rc<Node>) -> R<Outputs> {
         }
         "GeometryNodeSetCurveRadius" => {
             let mut c = (*eval.curves(node, "Curve")?).clone();
-            if c.nurbs.iter().any(|n| *n) {
+            if c.curved() {
                 return unsupported("GeometryNodeSetCurveRadius on a NURBS spline");
             }
             let context = super::points::curve_context(&c);
@@ -242,7 +267,7 @@ pub fn run(eval: &Eval, node: &Rc<Node>) -> R<Outputs> {
                         weight: vec![1.0; ev.pos.len()],
                         offsets: ev.offsets.clone(),
                         cyclic: ev.cyclic.clone(),
-                        nurbs: vec![false; ev.count()],
+                        kind: vec![curves::Kind::Poly; ev.count()],
                         resolution: vec![12; ev.count()],
                         z_up: ev.z_up,
                         radius: ev.radius.clone(),

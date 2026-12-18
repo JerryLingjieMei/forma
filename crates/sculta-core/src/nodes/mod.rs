@@ -27,7 +27,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-pub use curves::Curves;
+pub use curves::{Curves, Kind};
 pub use grid::Grid;
 pub use mesh::{Instances, Mat};
 
