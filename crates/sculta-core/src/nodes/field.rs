@@ -440,6 +440,56 @@ impl<'a> Ctx<'a> {
                 };
                 Ok(vec![("index".to_string(), F { dim: 1, n: d.len(), d })])
             }
+            "GeometryNodeInputShortestEdgePaths" => {
+                let Some(m) = self.mesh else {
+                    return unsupported("GeometryNodeInputShortestEdgePaths outside a mesh");
+                };
+                if self.domain != "POINT" {
+                    return unsupported("GeometryNodeInputShortestEdgePaths outside the point domain");
+                }
+                let n = m.positions.len();
+                let ends = match node.input("End Vertex", 0) {
+                    Some(v) => evaluate_on_mesh(self.eval, v, m, "POINT")?.component(0),
+                    None => vec![0.0; n],
+                };
+                let cost = match node.input("Edge Cost", 0) {
+                    Some(v) => evaluate_on_mesh(self.eval, v, m, "EDGE")?.component(0),
+                    None => vec![1.0; m.edges.len()],
+                };
+                let mut around = vec![vec![]; n];
+                for (i, [a, b]) in m.edges.iter().enumerate() {
+                    around[*a].push((*b, i));
+                    around[*b].push((*a, i));
+                }
+                let (mut next, mut total) = (vec![-1i64; n], vec![f32::INFINITY; n]);
+                let mut queue = std::collections::BinaryHeap::new();
+                let ordered = |c: f32, v: usize| std::cmp::Reverse((c.to_bits(), v));
+                for v in 0..n {
+                    if as_bool(ends[v]) {
+                        total[v] = 0.0;
+                        queue.push(ordered(0.0, v));
+                    }
+                }
+                while let Some(std::cmp::Reverse((bits, v))) = queue.pop() {
+                    let here = f32::from_bits(bits);
+                    if here > total[v] {
+                        continue;
+                    }
+                    for (w, e) in &around[v] {
+                        let via = here + cost[*e];
+                        if via < total[*w] {
+                            total[*w] = via;
+                            next[*w] = v as i64;
+                            queue.push(ordered(via, *w));
+                        }
+                    }
+                }
+                let total: Vec<f32> = total.iter().map(|c| if c.is_finite() { *c } else { 0.0 }).collect();
+                Ok(vec![
+                    ("next_vertex_index".to_string(), F { dim: 1, n, d: next.iter().map(|i| *i as f32).collect() }),
+                    ("total_cost".to_string(), F { dim: 1, n, d: total }),
+                ])
+            }
             "GeometryNodeProximity" => {
                 let target = self.eval.mesh(node, "Geometry")?;
                 let element = node.attr_text("target_element").unwrap_or_else(|| "FACES".into());

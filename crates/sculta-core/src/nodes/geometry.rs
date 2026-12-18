@@ -19,6 +19,7 @@ pub fn holds(kind: &str) -> bool {
             | "GeometryNodeFilletCurve"
             | "GeometryNodeCurveStar"
             | "GeometryNodeMeshToCurve"
+            | "GeometryNodeEdgePathsToCurves"
             | "GeometryNodeSubdivideCurve"
             | "GeometryNodeTrimCurve"
     )
@@ -148,6 +149,42 @@ pub fn run(eval: &Eval, node: &Rc<Node>) -> R<Outputs> {
                     (0..source.count()).map(|s| (first[source.offsets[s]], last[source.offsets[s]])).unzip();
                 curve(curves::trim(&source, &first, &last, by_length))
             }
+        }
+        "GeometryNodeEdgePathsToCurves" => {
+            let source = eval.mesh(node, "Mesh")?;
+            let m = &source.mesh;
+            let n = m.positions.len();
+            let starts = match node.input("Start Vertices", 0) {
+                Some(v) => field::evaluate_on_mesh(eval, v, m, "POINT")?.component(0),
+                None => vec![1.0; n],
+            };
+            let next = match node.input("Next Vertex Index", 0) {
+                Some(v) => field::evaluate_on_mesh(eval, v, m, "POINT")?.component(0),
+                None => vec![-1.0; n],
+            };
+            let mut c = Curves::default();
+            for v in 0..n {
+                if !field::as_bool(starts[v]) {
+                    continue;
+                }
+                let mut path = vec![v];
+                let mut seen = vec![false; n];
+                seen[v] = true;
+                let mut at = v;
+                loop {
+                    let to = next[at] as i64;
+                    if to < 0 || to as usize >= n || seen[to as usize] {
+                        break;
+                    }
+                    at = to as usize;
+                    seen[at] = true;
+                    path.push(at);
+                }
+                if path.len() > 1 {
+                    c.push_poly(path.iter().map(|i| m.positions[*i].map(|x| x as f32)).collect(), false);
+                }
+            }
+            curve(c)
         }
         "GeometryNodeCurveQuadraticBezier" => {
             let resolution = (number("Resolution", 16.0)? as usize).max(3);
