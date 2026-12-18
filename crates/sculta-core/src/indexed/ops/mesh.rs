@@ -2,7 +2,7 @@
 //! unless a given mask is empty, and leaves the mesh as edit mode writes it back.
 
 use super::{refuse, Mask, Object, Returned, Returned::Nothing, IDENTITY};
-use crate::indexed::{bmesh, Values, bridge, connect, cut, hull, merge, normals, offset, poke, quads, smooth, spin, subset, transform};
+use crate::indexed::{bmesh, bridge, connect, cut, hull, merge, normals, offset, poke, quads, smooth, spin, subset, transform};
 use crate::math::Vec3;
 use crate::operators;
 
@@ -155,17 +155,10 @@ operators! {
     }
 
     fn dissolve_limited(object, angle_limit: f64 = 0.0872665, use_dissolve_boundaries: bool => false, delimit: Vec<String> = vec!["NORMAL".into()], edge_mask: Mask = None) {
-        refuse("dissolve_limited", &[("delimit", delimit.iter().any(|d| d != "NORMAL" && d != "SHARP"))])?;
-        let mut chosen = object.select(None, edge_mask, None, "EDGE")?;
-        // SHARP: an edge marked sharp stays, whatever the angle across it.
-        if delimit.iter().any(|d| d == "SHARP") {
-            if let Some(Values::Bool(sharp)) =
-                object.mesh.attributes.iter().find(|a| a.name == "sharp_edge" && a.domain == "EDGE").map(|a| &a.values)
-            {
-                chosen.mask.iter_mut().zip(sharp).for_each(|(keep, &sharp)| *keep &= !sharp);
-            }
-        }
-        object.edit(|mesh| merge::dissolve_limited(mesh, Some(&chosen.mask), angle_limit))?;
+        let has = |d: &str| delimit.iter().any(|x| x == d);
+        refuse("dissolve_limited", &[("a delimit without NORMAL or beyond NORMAL and SHARP", !has("NORMAL") || delimit.iter().any(|d| d != "NORMAL" && d != "SHARP"))])?;
+        let chosen = object.select(None, edge_mask, None, "EDGE")?;
+        object.edit(|mesh| merge::dissolve_limited(mesh, Some(&chosen.mask), angle_limit, has("SHARP")))?;
         Ok(Nothing)
     }
 

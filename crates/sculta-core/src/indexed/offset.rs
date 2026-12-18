@@ -163,8 +163,8 @@ fn solidify_faces(mesh: &IndexedMesh, thickness: f64, offset: f64, use_rim: bool
         return Err("unsupported: solidify rim_only needs use_rim".into());
     }
     let users = mesh.edge_corners();
-    if let Some(e) = users.iter().position(|u| (u.is_empty() && nonmanifold.is_some()) || u.len() > 2) {
-        return Err(format!("unsupported: solidify edge {e} has {} faces; only manifold, boundary or (Simple mode) loose edges are supported", users[e].len()));
+    if let Some(e) = users.iter().position(|u| (u.is_empty() && nonmanifold.is_some()) || (u.len() > 2 && nonmanifold.is_none())) {
+        return Err(format!("unsupported: solidify edge {e} has {} faces; Simple mode takes manifold, boundary or loose edges, Complex mode no loose edge", users[e].len()));
     }
     let boundary = if use_rim { boundary_corners(mesh, |_| true) } else { Vec::new() };
     let mut on_boundary = vec![false; mesh.edges.len()];
@@ -189,7 +189,7 @@ fn solidify_faces(mesh: &IndexedMesh, thickness: f64, offset: f64, use_rim: bool
     let mut split_vertices: Vec<usize> = split.keys().copied().collect();
     split_vertices.sort_unstable();
     for &v in &split_vertices {
-        for (k, (sides, dir)) in split[&v].iter().enumerate() {
+        for (k, (sides, dir, _)) in split[&v].iter().enumerate() {
             let at = if k == 0 { v } else { out.vertex(moved(v, *dir), &[(v, 1.0)]) };
             for &s in sides.iter() {
                 slot.insert((v, s), at);
@@ -229,7 +229,7 @@ fn solidify_faces(mesh: &IndexedMesh, thickness: f64, offset: f64, use_rim: bool
         out.copy_face(mesh, f, range.clone(), |v| front_at(f, v));
     }
     if !rim_only {
-        for (f, range) in ranges.into_iter().enumerate() {
+        for (f, range) in ranges.iter().cloned().enumerate() {
             let corners: Vec<(usize, Row)> = range.rev().map(|c| (back_at(f, mesh.corner_verts[c]), smallvec::smallvec![(c, 1.0)])).collect();
             out.face(&[(f, 1.0)], &corners);
         }
@@ -245,6 +245,43 @@ fn solidify_faces(mesh: &IndexedMesh, thickness: f64, offset: f64, use_rim: bool
         for &(f, c) in &boundary {
             let v = mesh.corner_verts[c];
             out.edge(front_at(f, v), back_at(f, v), &[(rim_source(mesh, &users, &face_of, &vertex_edges[v], v), 1.0)]);
+        }
+        // Blender's boundary faces: where one fan of faces about a vertex (faces joined by its edges, a `topo_group`)
+        // has more than two open groups (an edge of three faces or more ends there), one face through each open
+        // group's vertex, in group order, closes the gap between them.
+        if use_rim {
+            for &v in &split_vertices {
+                let mut fan: HashMap<usize, usize> = HashMap::new();
+                let find = |f: usize, fan: &HashMap<usize, usize>| {
+                    let mut r = f;
+                    while let Some(&up) = fan.get(&r).filter(|&&up| up != r) {
+                        r = up;
+                    }
+                    r
+                };
+                for &e in &vertex_edges[v] {
+                    let faces: Vec<usize> = users[e].iter().map(|&c| face_of[c]).collect();
+                    for pair in faces.windows(2) {
+                        let (a, b) = (find(pair[0], &fan), find(pair[1], &fan));
+                        fan.insert(a, b);
+                    }
+                }
+                let mut open: Vec<(usize, Vec<usize>)> = Vec::new();
+                for (sides, _, closed) in &split[&v] {
+                    let root = find(sides[0] / 2, &fan);
+                    match open.iter_mut().find(|(r, _)| *r == root) {
+                        Some(o) if !closed => o.1.push(sides[0]),
+                        None if !closed => open.push((root, vec![sides[0]])),
+                        _ => {}
+                    }
+                }
+                for (_, sides) in open.into_iter().filter(|(_, sides)| sides.len() > 2) {
+                    let f = sides[0] / 2;
+                    let c = ranges[f].clone().find(|&c| mesh.corner_verts[c] == v).expect("a group's face holds its vertex");
+                    let corners: Vec<(usize, Row)> = sides.iter().map(|&s| (slot[&(v, s)], smallvec::smallvec![(c, 1.0)])).collect();
+                    out.face(&[(f, 1.0)], &corners);
+                }
+            }
         }
     }
     sides(&mut out, mesh, &boundary, &front_at, &back_at, true, |f, ca, cb| (f, ca, cb));
@@ -386,7 +423,7 @@ fn nonmanifold_offsets(mesh: &IndexedMesh, users: &[smallvec::SmallVec<[usize; 2
     }
     let limit = thickness32.abs() * clamp32;
     let (mut front_dir, mut back_dir) = (vec![[0.0f32; 3]; nv], vec![[0.0f32; 3]; nv]);
-    let mut split: HashMap<usize, Vec<(Vec<usize>, F3)>> = HashMap::new();
+    let mut split: HashMap<usize, Vec<(Vec<usize>, F3, bool)>> = HashMap::new();
     // An edge's unit direction; one of no length lies across its neighbours: those at its end less those at its start.
     let direction = |e: usize| {
         let [a, b] = mesh.edges[e];
@@ -470,7 +507,7 @@ fn nonmanifold_offsets(mesh: &IndexedMesh, users: &[smallvec::SmallVec<[usize; 2
             let dir = dir.map(|x| x * scale);
             if !regular {
                 let members = edges.iter().flat_map(|e| e.faces).filter(|&s| s != NONE).collect::<std::collections::BTreeSet<_>>();
-                split.entry(v).or_default().push((members.into_iter().collect(), dir));
+                split.entry(v).or_default().push((members.into_iter().collect(), dir, closed));
             } else if front {
                 front_dir[v] = dir
             } else {
@@ -482,8 +519,9 @@ fn nonmanifold_offsets(mesh: &IndexedMesh, users: &[smallvec::SmallVec<[usize; 2
 }
 
 /// The front and back moves of every vertex, and, for a vertex whose face sides do not fall into one front and one
-/// back group (faces wound against each other), each of its groups' face sides with that group's move.
-type Offsets = (Vec<F3>, Vec<F3>, HashMap<usize, Vec<(Vec<usize>, F3)>>);
+/// back group (faces wound against each other), each of its groups' face sides with that group's move and whether
+/// the group is closed (no rim edge).
+type Offsets = (Vec<F3>, Vec<F3>, HashMap<usize, Vec<(Vec<usize>, F3, bool)>>);
 
 const NONE: usize = usize::MAX;
 
@@ -503,17 +541,15 @@ struct NewEdge {
 fn new_edges(mesh: &IndexedMesh, users: &[usize], face_of: &[usize], normals: &[F3], direction: F3, e: usize) -> Vec<NewEdge> {
     let a = mesh.edges[e][0];
     let side = |c: usize| 2 * face_of[c] + usize::from(mesh.corner_verts[c] == a);
-    let [c0, c1] = match users[..] {
-        [c] => {
-            let s = side(c);
-            return vec![NewEdge { edge: e, faces: [s, NONE], angle: 0.0 }, NewEdge { edge: e, faces: [s ^ 1, NONE], angle: 0.0 }];
-        }
-        [c0, c1] => [c0, c1],
-        _ => unreachable!("solidify_faces refuses an edge of three faces or none"),
-    };
-    let sides = [side(c0), side(c1)];
+    if let [c] = users[..] {
+        let s = side(c);
+        return vec![NewEdge { edge: e, faces: [s, NONE], angle: 0.0 }, NewEdge { edge: e, faces: [s ^ 1, NONE], angle: 0.0 }];
+    }
+    // Every face's side keyed by its signed angle about the edge from the first face's, then one new edge
+    // between each face and the next around it (`sorted_faces`).
+    let sides: Vec<usize> = users.iter().map(|&c| side(c)).collect();
     let mut reference = [0.0f32; 3];
-    let mut angles = [0.0f32; 2];
+    let mut angles = vec![0.0f32; sides.len()];
     for (j, &s) in sides.iter().enumerate() {
         let f = s / 2;
         let mut n = if s & 1 == 1 { normals[f].map(|x| -x) } else { normals[f] };
@@ -537,11 +573,13 @@ fn new_edges(mesh: &IndexedMesh, users: &[usize], face_of: &[usize], normals: &[
             angles[j] = -angle;
         }
     }
-    let order = if angles[1] < angles[0] { [1, 0] } else { [0, 1] };
-    (0..2)
+    let mut order: Vec<usize> = (0..sides.len()).collect();
+    order.sort_by(|&i, &j| angles[i].total_cmp(&angles[j]));
+    (0..order.len())
         .map(|j| {
-            let gap = angles[order[(j + 1) % 2]] - angles[order[j]];
-            NewEdge { edge: e, faces: [sides[order[j]], sides[order[(j + 1) % 2]] ^ 1], angle: if gap < 0.0 { (gap as f64 + std::f64::consts::TAU) as f32 } else { gap } }
+            let next = order[(j + 1) % order.len()];
+            let gap = angles[next] - angles[order[j]];
+            NewEdge { edge: e, faces: [sides[order[j]], sides[next] ^ 1], angle: if gap < 0.0 { (gap as f64 + std::f64::consts::TAU) as f32 } else { gap } }
         })
         .collect()
 }

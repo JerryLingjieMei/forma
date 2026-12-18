@@ -326,10 +326,8 @@ pub fn bisect_marked(mesh: &IndexedMesh, faces: &[bool], everything: bool, point
             if c + 1 == range.end { range.start } else { c + 1 }
         };
         let mut cut = Vec::new();
+        // Every edge on the plane is cut geometry, a loose one too (Blender tags it like the rest).
         for (e, &[a, b]) in out.mesh.edges.iter().enumerate().filter(|&(_, &[a, b])| on(a) && on(b)) {
-            if users[e].is_empty() {
-                return Err(format!("unsupported: bisect fill over cut edge {e} with 0 faces"));
-            }
             cut.push((e, a, b));
         }
         // The scan fill drops dangling edges (a vertex with one cut edge) again and again, so only
@@ -355,7 +353,7 @@ pub fn bisect_marked(mesh: &IndexedMesh, faces: &[bool], everything: bool, point
                 }
             }
         }
-        // Each loop walks against the winding of the first face on its lowest edge (the one face a
+        // Each loop walks against the winding of the first face on its lowest edge with a face (the one face a
         // cut edge has when a side is cleared), from its lowest vertex.
         let mut loops: Vec<Vec<usize>> = Vec::new();
         let mut walked: std::collections::HashSet<usize> = std::collections::HashSet::new();
@@ -382,7 +380,9 @@ pub fn bisect_marked(mesh: &IndexedMesh, faces: &[bool], everything: bool, point
             if ring.len() < 3 {
                 return Err("unsupported: bisect fill over an open cut".into());
             }
-            let k = (0..ring_edges.len()).min_by_key(|&k| ring_edges[k]).unwrap();
+            let Some(k) = (0..ring_edges.len()).filter(|&k| !users[ring_edges[k]].is_empty()).min_by_key(|&k| ring_edges[k]) else {
+                return Err("unsupported: bisect fill over a loop of loose edges".into());
+            };
             let c = users[ring_edges[k]][0];
             if out.mesh.corner_verts[c] == ring[k] {
                 ring[1..].reverse();

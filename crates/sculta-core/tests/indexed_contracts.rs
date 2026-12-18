@@ -166,12 +166,22 @@ fn native_mesh_ops_keep_bounds_and_topology() {
     let capped = cut::bisect(&cube, &[true, true, true, true, true, true], true, Vec3::new(0.0, 0.0, 0.5), Vec3::Z, true, false, true, 1e-4).unwrap();
     assert_valid(&capped, true);
     assert_eq!(capped.mesh.face_sizes.len(), 6);
+    let mut wired = cube.clone();
+    wired.positions.extend([[0.2, 0.5, 0.5], [0.8, 0.5, 0.5]]);
+    wired.edges.push([8, 9]);
+    let capped = cut::bisect(&wired, &[true, true, true, true, true, true], true, Vec3::new(0.0, 0.0, 0.5), Vec3::Z, true, false, true, 1e-4).unwrap();
+    assert_eq!(capped.mesh.face_sizes.len(), 6);
     let fine = cut::subdivide(&cube, &[true, true, true, true, true, true], 2).unwrap();
     assert_valid(&fine, true);
     assert_eq!((fine.mesh.positions.len(), fine.mesh.face_sizes.len()), (56, 54));
-    let flat = merge::dissolve_limited(&fine.mesh, None, 0.1).unwrap();
+    let flat = merge::dissolve_limited(&fine.mesh, None, 0.1, false).unwrap();
     assert_valid(&flat, true);
     assert_eq!((flat.mesh.positions.len(), flat.mesh.face_sizes.len()), (8, 6));
+    let mut creased = fine.mesh.clone();
+    let values = sculta_core::indexed::Values::Bool(vec![true; creased.edges.len()]);
+    creased.attributes.push(sculta_core::indexed::Attribute { name: "sharp_edge".into(), domain: "EDGE".into(), data_type: "BOOLEAN".into(), width: 1, values });
+    let kept = merge::dissolve_limited(&creased, None, 0.1, true).unwrap();
+    assert_eq!((kept.mesh.positions.len(), kept.mesh.face_sizes.len()), (56, 54));
     let mut corners = vec![false; fine.mesh.positions.len()];
     corners[32..].fill(true);
     let coarse = merge::dissolve_verts(&fine.mesh, &corners).unwrap();
@@ -734,4 +744,30 @@ fn dag_vertex_normals_ray_cast_and_unsubdivide_selection_contracts() {
     assert!(unsub.select[0].as_ref().unwrap().iter().all(|&b| b));
     assert!(unsub.select[1].as_ref().unwrap().iter().all(|&b| b));
     assert!(unsub.select[2].as_ref().unwrap().iter().all(|&b| b));
+}
+
+#[test]
+fn solidify_complex_splits_an_edge_of_three_faces() {
+    // Three fins on the x axis (towards +y, -y and +z): Complex mode gives the shared vertices one copy per
+    // wedge between fins and caps each end with a triangle through them (Blender: 18 vertices, 17 faces, closed).
+    let positions = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [1.0, -1.0, 0.0], [0.0, -1.0, 0.0], [1.0, 0.0, 1.0], [0.0, 0.0, 1.0]];
+    let faces = [[0, 1, 2, 3], [1, 0, 5, 4], [0, 1, 6, 7]];
+    let mut edges: Vec<[usize; 2]> = Vec::new();
+    let mut corner_edges = Vec::new();
+    for face in &faces {
+        for k in 0..4 {
+            let key = [face[k].min(face[(k + 1) % 4]), face[k].max(face[(k + 1) % 4])];
+            let e = edges.iter().position(|e| *e == key).unwrap_or_else(|| {
+                edges.push(key);
+                edges.len() - 1
+            });
+            corner_edges.push(e);
+        }
+    }
+    let fins = IndexedMesh { positions, edges, face_sizes: vec![4; 3], corner_verts: faces.concat(), corner_edges, ..Default::default() };
+    let shell = sculta_core::indexed::offset::solidify(&fins, 0.2, 0.0, true, false, 0.0, false, Some((1e-4, false))).unwrap();
+    assert_valid(&shell, true);
+    assert_eq!((shell.mesh.positions.len(), shell.mesh.face_sizes.len()), (18, 17));
+    let (lo, hi) = bounds(&shell.mesh);
+    assert!((lo[1] + 1.0).abs() < 1e-6 && (hi[1] - 1.0).abs() < 1e-6 && (lo[2] + 0.1).abs() < 1e-6 && (hi[2] - 1.0).abs() < 1e-6);
 }

@@ -2,7 +2,7 @@
 
 use super::{check, IndexedMesh, Row, Sourced};
 use crate::math::Vec3;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 type Ring = Vec<(usize, Row)>;
 
@@ -61,7 +61,7 @@ fn join(faces: Vec<(usize, Ring)>, root: &mut [usize]) -> Vec<(usize, Ring)> {
 /// corners is emptied (callers drop it) and an existing edge between the two far vertices merges
 /// into the stretched one. Edges are kept only where faces still use them or the input had them
 /// loose; returns the loose edges left.
-fn collapse(mesh: &IndexedMesh, faces: &mut [(usize, Ring)], rank: &[usize], edge_rows: &mut HashMap<(usize, usize), Row>, candidate: &[bool], limit: Option<f64>) -> BTreeSet<(usize, usize)> {
+fn collapse(mesh: &IndexedMesh, faces: &mut [(usize, Ring)], rank: &[usize], edge_rows: &mut HashMap<(usize, usize), Row>, candidate: &[bool], limit: Option<f64>, sharp: &HashSet<(usize, usize)>) -> BTreeSet<(usize, usize)> {
     let n = mesh.positions.len();
     let loops = |ring: &Ring| (0..ring.len()).map(|k| (ring[k].0, ring[(k + 1) % ring.len()].0)).collect::<Vec<_>>();
     let mut faces_of = vec![Vec::new(); n];
@@ -107,7 +107,8 @@ fn collapse(mesh: &IndexedMesh, faces: &mut [(usize, Ring)], rank: &[usize], edg
         users
     };
     // Blender's `bm_vert_edge_face_angle`: the bend between the two edges, scaled by the fold
-    // across the first edge's faces unless the vertex touches a flipped (delimiting) edge.
+    // across the first edge's faces unless the vertex touches a delimiting manifold edge: a flipped one,
+    // or a sharp one under the SHARP delimit.
     let cost = |v: usize, disk: &[Vec<usize>], ends: &[[usize; 2]], faces: &[(usize, Ring)], faces_of: &[Vec<usize>], normals: &[[f32; 3]]| -> f32 {
         let unit = 90.0f32 * (std::f64::consts::PI / 180.0) as f32;
         let angle = match disk[v][..] {
@@ -118,7 +119,7 @@ fn collapse(mesh: &IndexedMesh, faces: &mut [(usize, Ring)], rank: &[usize], edg
             _ => unit,
         };
         let corner = |(f, k): (usize, usize)| faces[f].1[k].0;
-        let delimits = disk[v].iter().any(|&e| matches!(radial(ends[e], faces, faces_of)[..], [l, m] if corner(l) == corner(m)));
+        let delimits = disk[v].iter().any(|&e| matches!(radial(ends[e], faces, faces_of)[..], [l, m] if corner(l) == corner(m) || sharp.contains(&key(ends[e][0], ends[e][1]))));
         match radial(ends[disk[v][0]], faces, faces_of)[..] {
             [(f, _), (g, _)] if !delimits => ((angle * (1.0 / unit)) * (normalized_angle(normals[f], normals[g]) * (1.0 / unit))) * unit,
             _ => angle,
@@ -423,11 +424,12 @@ fn face_normal(mesh: &IndexedMesh, ring: &Ring) -> [f32; 3] {
     }
 }
 
-/// Blender's Limited Dissolve (`BM_mesh_decimate_dissolve_ex`, NORMAL delimit) over the selected
+/// Blender's Limited Dissolve (`BM_mesh_decimate_dissolve_ex`, NORMAL delimit, and SHARP when `delimit_sharp`: an
+/// edge marked `sharp_edge` neither dissolves nor lets a vertex on it bend its cost) over the selected
 /// edges: face pairs across the flattest contiguous edges join greedily in `BLI_heap` order (a join
 /// whose outline is not one simple loop is refused), then the selected vertices left between two
 /// nearly straight edges collapse. Joined faces take Blender's face-pool slots and are selected.
-pub fn dissolve_limited(mesh: &IndexedMesh, edge_mask: Option<&[bool]>, angle_limit: f64) -> Result<Sourced, String> {
+pub fn dissolve_limited(mesh: &IndexedMesh, edge_mask: Option<&[bool]>, angle_limit: f64, delimit_sharp: bool) -> Result<Sourced, String> {
     mesh.validate()?;
     let angle_limit = angle_limit.min(std::f64::consts::FRAC_PI_2);
     let selected = edge_mask.map_or_else(|| vec![true; mesh.edges.len()], <[bool]>::to_vec);
@@ -453,8 +455,15 @@ pub fn dissolve_limited(mesh: &IndexedMesh, edge_mask: Option<&[bool]>, angle_li
             append(&mut radial, &mut head, e, f, corner.0);
         }
     }
+    let sharp_edges: Vec<bool> = match mesh.attributes.iter().find(|a| delimit_sharp && a.name == "sharp_edge" && a.domain == "EDGE").map(|a| &a.values) {
+        Some(super::Values::Bool(v)) => v.clone(),
+        _ => vec![false; mesh.edges.len()],
+    };
     let cost = |e: usize, radial: &[Vec<(usize, usize)>], normals: &[[f32; 3]]| -> f32 {
         let [(f, v), (g, w)] = radial[e][..] else { return f32::MAX };
+        if sharp_edges[e] {
+            return f32::MAX;
+        }
         let (a, b) = (normals[f], normals[g]);
         if v == w {
             return f32::MAX;
@@ -552,7 +561,8 @@ pub fn dissolve_limited(mesh: &IndexedMesh, edge_mask: Option<&[bool]>, angle_li
         candidate[b] = true;
     }
     let mut edge_rows = original_edge_rows(mesh);
-    let wires = collapse(mesh, &mut faces, &rank, &mut edge_rows, &candidate, Some(angle_limit));
+    let sharp: HashSet<(usize, usize)> = mesh.edges.iter().zip(&sharp_edges).filter(|(_, &s)| s).map(|(&[a, b], _)| key(a, b)).collect();
+    let wires = collapse(mesh, &mut faces, &rank, &mut edge_rows, &candidate, Some(angle_limit), &sharp);
     let (faces, region): (Vec<(usize, Ring)>, Vec<bool>) = faces.into_iter().zip(rank).filter(|((_, ring), _)| !ring.is_empty()).map(|(face, r)| (face, r >= mesh.face_sizes.len())).unzip();
     let mut out = emit(mesh, &faces, &edge_rows, &wires);
     out.carry_and_select_faces(mesh, &region);
@@ -581,7 +591,7 @@ pub fn dissolve_verts(mesh: &IndexedMesh, selected: &[bool]) -> Result<Sourced, 
     let mut faces = join(rings(mesh), &mut root);
     let mut edge_rows = original_edge_rows(mesh);
     let rank: Vec<usize> = (0..faces.len()).collect();
-    let wires = collapse(mesh, &mut faces, &rank, &mut edge_rows, selected, None);
+    let wires = collapse(mesh, &mut faces, &rank, &mut edge_rows, selected, None, &HashSet::new());
     faces.retain(|(_, ring)| !ring.is_empty());
     let mut out = emit(mesh, &faces, &edge_rows, &wires);
     out.select_faces(vec![false; out.mesh.face_sizes.len()]);
