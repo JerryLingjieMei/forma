@@ -83,7 +83,16 @@ impl Evaluated {
 impl Curves {
     pub fn poly(points: Vec<V>, cyclic: bool) -> Curves {
         let n = points.len();
-        Curves { weight: vec![1.0; n], pos: points, offsets: vec![0, n], cyclic: vec![cyclic], nurbs: vec![false], resolution: vec![12], z_up: false, radius: vec![] }
+        Curves {
+            weight: vec![1.0; n],
+            pos: points,
+            offsets: vec![0, n],
+            cyclic: vec![cyclic],
+            nurbs: vec![false],
+            resolution: vec![12],
+            z_up: false,
+            radius: vec![],
+        }
     }
 
     pub fn push_poly(&mut self, points: Vec<V>, cyclic: bool) {
@@ -108,16 +117,27 @@ impl Curves {
         let (spans, width) = (shape[0], shape[2]);
         let dim = width - 1;
         let at = |s: usize, k: usize, c: usize| data[(s * 4 + k) * width + c];
-        let lift = |s: usize, k: usize| -> [f64; 3] { [at(s, k, 0), at(s, k, 1), if dim == 3 { at(s, k, 2) } else { 0.0 }] };
+        let lift =
+            |s: usize, k: usize| -> [f64; 3] { [at(s, k, 0), at(s, k, 1), if dim == 3 { at(s, k, 2) } else { 0.0 }] };
         let weight = |s: usize, k: usize| at(s, k, dim);
         let ends_meet = (0..dim).all(|c| at(spans - 1, 3, c) == at(0, 0, c));
-        let bulges = || (0..2).map(|c| (0..4).map(|k| at(0, k, c)).fold(f64::NEG_INFINITY, f64::max) - (0..4).map(|k| at(0, k, c)).fold(f64::INFINITY, f64::min)).fold(f64::INFINITY, f64::min) > WELD_TOL;
+        let bulges = || {
+            (0..2)
+                .map(|c| {
+                    (0..4).map(|k| at(0, k, c)).fold(f64::NEG_INFINITY, f64::max)
+                        - (0..4).map(|k| at(0, k, c)).fold(f64::INFINITY, f64::min)
+                })
+                .fold(f64::INFINITY, f64::min)
+                > WELD_TOL
+        };
         let closed = ends_meet && (spans > 1 || bulges());
         let polyline = (0..spans).all(|s| {
-            (0..4).all(|k| (weight(s, k) - 1.0).abs() <= 1e-12) && (0..dim).all(|c| {
-                let (a, b) = (at(s, 0, c), at(s, 3, c));
-                (at(s, 1, c) - (2.0 * a + b) / 3.0).abs() <= WELD_TOL && (at(s, 2, c) - (a + 2.0 * b) / 3.0).abs() <= WELD_TOL
-            })
+            (0..4).all(|k| (weight(s, k) - 1.0).abs() <= 1e-12)
+                && (0..dim).all(|c| {
+                    let (a, b) = (at(s, 0, c), at(s, 3, c));
+                    (at(s, 1, c) - (2.0 * a + b) / 3.0).abs() <= WELD_TOL
+                        && (at(s, 2, c) - (a + 2.0 * b) / 3.0).abs() <= WELD_TOL
+                })
         });
         let (points, weights): (Vec<V>, Vec<f32>) = if polyline {
             let mut anchors: Vec<[f64; 3]> = (0..spans).map(|s| lift(s, 0)).collect();
@@ -128,12 +148,16 @@ impl Curves {
             let n = anchors.len();
             (anchors.iter().map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect(), vec![1.0; n])
         } else {
-            let mut rows: Vec<([f64; 3], f64)> = (0..spans).flat_map(|s| (0..3).map(move |k| (s, k))).map(|(s, k)| (lift(s, k), weight(s, k))).collect();
+            let mut rows: Vec<([f64; 3], f64)> =
+                (0..spans).flat_map(|s| (0..3).map(move |k| (s, k))).map(|(s, k)| (lift(s, k), weight(s, k))).collect();
             rows.push((lift(spans - 1, 3), weight(spans - 1, 3)));
             if closed {
                 rows.pop();
             }
-            (rows.iter().map(|(p, _)| [p[0] as f32, p[1] as f32, p[2] as f32]).collect(), rows.iter().map(|(_, w)| *w as f32).collect())
+            (
+                rows.iter().map(|(p, _)| [p[0] as f32, p[1] as f32, p[2] as f32]).collect(),
+                rows.iter().map(|(_, w)| *w as f32).collect(),
+            )
         };
         if self.offsets.is_empty() {
             self.offsets.push(0);
@@ -147,7 +171,8 @@ impl Curves {
     }
 
     pub fn evaluated(&self) -> Evaluated {
-        let mut out = Evaluated { pos: vec![], offsets: vec![0], cyclic: self.cyclic.clone(), z_up: self.z_up, radius: vec![] };
+        let mut out =
+            Evaluated { pos: vec![], offsets: vec![0], cyclic: self.cyclic.clone(), z_up: self.z_up, radius: vec![] };
         for c in 0..self.count() {
             let (a, b) = (self.offsets[c], self.offsets[c + 1]);
             if !self.nurbs[c] {
@@ -163,7 +188,10 @@ impl Curves {
                 for s in 0..spans {
                     let idx = |k: usize| (3 * s + k) % n;
                     for i in 0..res {
-                        out.pos.push(rational_bezier(&[0, 1, 2, 3].map(|k| (p[idx(k)], w[idx(k)])), i as f64 / res as f64));
+                        out.pos.push(rational_bezier(
+                            &[0, 1, 2, 3].map(|k| (p[idx(k)], w[idx(k)])),
+                            i as f64 / res as f64,
+                        ));
                     }
                 }
                 if !self.cyclic[c] {
@@ -238,7 +266,9 @@ pub fn poly_tangents(p: &[V], cyclic: bool) -> Vec<V> {
         return vec![[0.0, 0.0, 1.0]];
     }
     let mut t = vec![[0.0; 3]; n];
-    let Some(first) = (0..n - 1).find(|&i| delta_dir(p[i], p[i + 1]).is_some()) else { return vec![[0.0, 0.0, 1.0]; n] };
+    let Some(first) = (0..n - 1).find(|&i| delta_dir(p[i], p[i + 1]).is_some()) else {
+        return vec![[0.0, 0.0, 1.0]; n];
+    };
     let dir = delta_dir(p[first], p[first + 1]).unwrap();
     for item in t.iter_mut().take(first + 1) {
         *item = dir;
@@ -322,10 +352,16 @@ fn angle_signed_on_axis(v1: V, v2: V, axis: V) -> f32 {
 
 /// `calculate_normals_z_up`: the tangent crossed with +Z, +X where the tangent is vertical.
 pub fn poly_normals_z_up(t: &[V]) -> Vec<V> {
-    t.iter().map(|&t| {
-        let c = cross(t, [0.0, 0.0, 1.0]);
-        if is_zero(c) { [1.0, 0.0, 0.0] } else { normalize(c) }
-    }).collect()
+    t.iter()
+        .map(|&t| {
+            let c = cross(t, [0.0, 0.0, 1.0]);
+            if is_zero(c) {
+                [1.0, 0.0, 0.0]
+            } else {
+                normalize(c)
+            }
+        })
+        .collect()
 }
 
 pub fn poly_normals_minimum(t: &[V], cyclic: bool) -> Vec<V> {
@@ -394,8 +430,14 @@ struct Combo {
 /// `Curve to Mesh`: `profile` swept along `main`, one profile copy per evaluated point of `main`
 /// scaled by `scales` (one value per evaluated point, or empty for 1); `None` profile (or a single
 /// point at the origin) is the wire mesh of `main`.
-pub fn curve_to_mesh(main: &Evaluated, profile: Option<&Evaluated>, scales: &[f32], fill_caps: bool) -> Result<IndexedMesh, String> {
-    let origin = Evaluated { pos: vec![[0.0; 3]], offsets: vec![0, 1], cyclic: vec![false], z_up: false, radius: vec![] };
+pub fn curve_to_mesh(
+    main: &Evaluated,
+    profile: Option<&Evaluated>,
+    scales: &[f32],
+    fill_caps: bool,
+) -> Result<IndexedMesh, String> {
+    let origin =
+        Evaluated { pos: vec![[0.0; 3]], offsets: vec![0, 1], cyclic: vec![false], z_up: false, radius: vec![] };
     let profile = profile.unwrap_or(&origin);
     let mut combos = Vec::new();
     let (mut vert, mut edge, mut loop_, mut face) = (0, 0, 0, 0);
@@ -407,7 +449,18 @@ pub fn curve_to_mesh(main: &Evaluated, profile: Option<&Evaluated>, scales: &[f3
             if profile_points == 0 {
                 return Err("an empty profile curve".into());
             }
-            combos.push(Combo { im, ip, vert, edge, loop_, face, main_cyclic, profile_cyclic, main_points, profile_points });
+            combos.push(Combo {
+                im,
+                ip,
+                vert,
+                edge,
+                loop_,
+                face,
+                main_cyclic,
+                profile_cyclic,
+                main_points,
+                profile_points,
+            });
             let profile_segments = segments(profile_points, profile_cyclic);
             let caps = fill_caps && has_caps(main_cyclic, profile_cyclic, profile_segments);
             let tube = main_segments * profile_segments;
@@ -417,7 +470,14 @@ pub fn curve_to_mesh(main: &Evaluated, profile: Option<&Evaluated>, scales: &[f3
             loop_ += tube * 4 + if caps { profile_segments * 2 } else { 0 };
         }
     }
-    let mut mesh = IndexedMesh { positions: vec![[0.0; 3]; vert], edges: vec![[0, 0]; edge], face_sizes: vec![0; face], corner_verts: vec![0; loop_], corner_edges: vec![0; loop_], ..Default::default() };
+    let mut mesh = IndexedMesh {
+        positions: vec![[0.0; 3]; vert],
+        edges: vec![[0, 0]; edge],
+        face_sizes: vec![0; face],
+        corner_verts: vec![0; loop_],
+        corner_edges: vec![0; loop_],
+        ..Default::default()
+    };
     for c in &combos {
         if c.main_points > 0 && c.profile_points > 0 {
             fill_topology(c, fill_caps, &mut mesh);
@@ -442,8 +502,20 @@ pub fn curve_to_mesh(main: &Evaluated, profile: Option<&Evaluated>, scales: &[f3
                 sharp_edges[last + i] = true;
             }
         }
-        mesh.attributes.push(Attribute { name: "sharp_face".into(), domain: "FACE".into(), data_type: "BOOLEAN".into(), width: 1, values: Values::Bool(sharp_faces) });
-        mesh.attributes.push(Attribute { name: "sharp_edge".into(), domain: "EDGE".into(), data_type: "BOOLEAN".into(), width: 1, values: Values::Bool(sharp_edges) });
+        mesh.attributes.push(Attribute {
+            name: "sharp_face".into(),
+            domain: "FACE".into(),
+            data_type: "BOOLEAN".into(),
+            width: 1,
+            values: Values::Bool(sharp_faces),
+        });
+        mesh.attributes.push(Attribute {
+            name: "sharp_edge".into(),
+            domain: "EDGE".into(),
+            data_type: "BOOLEAN".into(),
+            width: 1,
+            values: Values::Bool(sharp_edges),
+        });
     }
     let ignore_profile = profile.pos.len() == 1 && profile.pos[0] == [0.0; 3];
     if ignore_profile {
@@ -533,8 +605,18 @@ fn fill_topology(c: &Combo, fill_caps: bool, mesh: &mut IndexedMesh) {
             let main_edge = main_edges_start + main_segments * ip;
             let next_main_edge = main_edges_start + main_segments * next_profile;
             mesh.face_sizes[ring_face + ip] = 4;
-            mesh.corner_verts[l..l + 4].copy_from_slice(&[ring_vert + ip, ring_vert + next_profile, next_ring_vert + next_profile, next_ring_vert + ip]);
-            mesh.corner_edges[l..l + 4].copy_from_slice(&[ring_edge + ip, next_main_edge + ring, next_ring_edge + ip, main_edge + ring]);
+            mesh.corner_verts[l..l + 4].copy_from_slice(&[
+                ring_vert + ip,
+                ring_vert + next_profile,
+                next_ring_vert + next_profile,
+                next_ring_vert + ip,
+            ]);
+            mesh.corner_edges[l..l + 4].copy_from_slice(&[
+                ring_edge + ip,
+                next_main_edge + ring,
+                next_ring_edge + ip,
+                main_edge + ring,
+            ]);
         }
     }
     if fill_caps && has_caps(c.main_cyclic, c.profile_cyclic, profile_segments) {
@@ -547,7 +629,8 @@ fn fill_topology(c: &Combo, fill_caps: bool, mesh: &mut IndexedMesh) {
         for i in 0..profile_segments {
             let inv = profile_segments - i - 1;
             mesh.corner_verts[cap_loop + i] = vo + inv;
-            mesh.corner_edges[cap_loop + i] = profile_edges_start + if i == profile_segments - 1 { profile_segments - 1 } else { inv - 1 };
+            mesh.corner_edges[cap_loop + i] =
+                profile_edges_start + if i == profile_segments - 1 { profile_segments - 1 } else { inv - 1 };
             mesh.corner_verts[cap_loop + profile_segments + i] = last_ring_vert + i;
             mesh.corner_edges[cap_loop + profile_segments + i] = last_ring_edge + i;
         }
@@ -594,6 +677,81 @@ pub(super) fn sample_at_length(lengths: &[f32], at: f32, hint: &mut Hint) -> (us
     let inverse = if span == 0.0 { 0.0 } else { 1.0 / span };
     *hint = Hint(Some((segment, start, inverse)));
     (segment, (at - start) * inverse)
+}
+
+/// `Subdivide Curve` of POLY splines: `cuts[i]` points evenly between control point `i` and the next.
+pub fn subdivide(c: &Curves, cuts: &[usize]) -> Curves {
+    let mut out = Curves { z_up: c.z_up, ..Default::default() };
+    let mut radius = vec![];
+    for s in 0..c.count() {
+        let range = c.offsets[s]..c.offsets[s + 1];
+        let n = range.len();
+        let mut points = vec![];
+        for i in 0..n {
+            let (a, b) = (c.pos[range.start + i], c.pos[range.start + (i + 1) % n]);
+            points.push(a);
+            let last = i + 1 == n && !c.cyclic[s];
+            let k = if last { 0 } else { cuts[range.start + i] };
+            let radii =
+                (!c.radius.is_empty()).then(|| (c.radius[range.start + i], c.radius[range.start + (i + 1) % n]));
+            if let Some((r, _)) = radii {
+                radius.push(r);
+            }
+            for j in 1..=k {
+                let t = j as f32 / (k + 1) as f32;
+                points.push([0, 1, 2].map(|d| a[d] * (1.0 - t) + b[d] * t));
+                if let Some((ra, rb)) = radii {
+                    radius.push(ra * (1.0 - t) + rb * t);
+                }
+            }
+        }
+        out.push_poly(points, c.cyclic[s]);
+    }
+    out.radius = radius;
+    out
+}
+
+/// `Trim Curve` of POLY splines between the `start` and `end` of each (factors, or lengths when `by_length`).
+pub fn trim(c: &Curves, start: &[f32], end: &[f32], by_length: bool) -> Curves {
+    let mut out = Curves { z_up: c.z_up, ..Default::default() };
+    for s in 0..c.count() {
+        let p = &c.pos[c.offsets[s]..c.offsets[s + 1]];
+        let n = p.len();
+        let lengths = accumulated_lengths(p, c.cyclic[s]);
+        let total = lengths.last().copied().unwrap_or(0.0);
+        let (a, b) = (start[s], end[s]);
+        let (a, b) = if by_length {
+            (a.clamp(0.0, total), b.clamp(0.0, total))
+        } else {
+            (a.clamp(0.0, 1.0) * total, b.clamp(0.0, 1.0) * total)
+        };
+        if n < 2 || total == 0.0 {
+            out.push_poly(p.to_vec(), c.cyclic[s]);
+            continue;
+        }
+        let wraps = c.cyclic[s] && b < a;
+        let (lo, hi) = if a < b || wraps { (a, b) } else { (a, a) };
+        let mut hint = Hint::default();
+        let (seg_a, fac_a) = sample_at_length(&lengths, lo, &mut hint);
+        let (seg_b, fac_b) = sample_at_length(&lengths, hi, &mut hint);
+        let seg_b = if wraps { seg_b + n } else { seg_b };
+        let at = |seg: usize, f: f32| {
+            let (u, v) = (p[seg % n], p[(seg + 1) % n]);
+            [0, 1, 2].map(|k| u[k] * (1.0 - f) + v[k] * f)
+        };
+        if lo == hi && !wraps {
+            out.push_poly(vec![at(seg_a, fac_a)], false);
+            continue;
+        }
+        let mut points = vec![at(seg_a, fac_a)];
+        if seg_b > seg_a {
+            let through = if fac_b == 0.0 { seg_b } else { seg_b + 1 };
+            points.extend((seg_a + 1..through).map(|i| p[i % n]));
+        }
+        points.push(at(seg_b, fac_b));
+        out.push_poly(points, false);
+    }
+    out
 }
 
 /// The number of samples `Resample Curve` takes at a spacing of `length` along each curve.
@@ -647,7 +805,11 @@ fn rotate_around_axis(vector: V, center: V, axis: V, angle: f32) -> V {
     let ico = 1.0 - c;
     let nsi = mul_s(axis, s);
     let n = |a: usize, b: usize| axis[a] * axis[b] * ico;
-    let m = [[n(0, 0) + c, n(0, 1) + nsi[2], n(0, 2) - nsi[1]], [n(0, 1) - nsi[2], n(1, 1) + c, n(1, 2) + nsi[0]], [n(0, 2) + nsi[1], n(1, 2) - nsi[0], n(2, 2) + c]];
+    let m = [
+        [n(0, 0) + c, n(0, 1) + nsi[2], n(0, 2) - nsi[1]],
+        [n(0, 1) - nsi[2], n(1, 1) + c, n(1, 2) + nsi[0]],
+        [n(0, 2) + nsi[1], n(1, 2) - nsi[0], n(2, 2) + c],
+    ];
     let out = [0, 1, 2].map(|k| r[0] * m[0][k] + r[1] * m[1][k] + m[2][k] * r[2]);
     add(out, center)
 }
@@ -675,7 +837,8 @@ pub fn fillet_poly(c: &Curves, radius: &[f32], counts: &[i32], limit: bool) -> R
         let n = p.len();
         let cyclic = c.cyclic[s];
         let dirs: Vec<V> = (0..n).map(|i| normalize(sub(p[(i + 1) % n], p[i]))).collect();
-        let angles: Vec<f32> = (0..n).map(|i| std::f32::consts::PI - angle_v3v3(mul_s(dirs[(i + n - 1) % n], -1.0), dirs[i])).collect();
+        let angles: Vec<f32> =
+            (0..n).map(|i| std::f32::consts::PI - angle_v3v3(mul_s(dirs[(i + n - 1) % n], -1.0), dirs[i])).collect();
         let mut radii: Vec<f32> = radius[a..b].to_vec();
         for i in 0..n {
             if angles[i] >= std::f32::consts::PI || is_zero(dirs[(i + n - 1) % n]) || is_zero(dirs[i]) {
@@ -690,7 +853,13 @@ pub fn fillet_poly(c: &Curves, radius: &[f32], counts: &[i32], limit: bool) -> R
                 } else {
                     let (ip, inx) = ((i + n - 1) % n, (i + 1) % n);
                     let end = |j: usize| if !cyclic && (j == 0 || j == n - 1) { 0.0 } else { input[j] };
-                    limit_radius(p[ip], p[i], p[inx], [angles[ip], angles[i], angles[inx]], [end(ip), input[i], end(inx)])
+                    limit_radius(
+                        p[ip],
+                        p[i],
+                        p[inx],
+                        [angles[ip], angles[i], angles[inx]],
+                        [end(ip), input[i], end(inx)],
+                    )
                 };
             }
         }

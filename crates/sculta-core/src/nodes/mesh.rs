@@ -21,6 +21,7 @@ pub fn holds(kind: &str) -> bool {
             | "GeometryNodeMeshGrid"
             | "GeometryNodeInstanceOnPoints"
             | "GeometryNodeDeleteGeometry"
+            | "GeometryNodeSeparateGeometry"
             | "GeometryNodeMergeByDistance"
             | "GeometryNodeStoreNamedAttribute"
     )
@@ -701,6 +702,33 @@ pub fn normals(m: &IndexedMesh, domain: &str) -> R<field::F> {
 
 /// Blender's `adapt_domain` between the point, edge, face and corner domains of a mesh: values are averaged over the elements
 /// a target element touches (integers rounded, booleans all of them going to a face or edge and any of them going to a point).
+/// The selection field of `node` on `domain` of `mesh` (everything when absent), one flag per element.
+fn selected(eval: &Eval, node: &Node, mesh: &Mesh, domain: &str) -> R<Vec<bool>> {
+    let n = domain_size(&mesh.mesh, domain);
+    match node.input("Selection", 0) {
+        None => Ok(vec![true; n]),
+        Some(v) => {
+            domain_points(&mesh.mesh, domain)?;
+            Ok(field::evaluate_on_mesh(eval, v, &mesh.mesh, domain)?
+                .component(0)
+                .iter()
+                .cycle()
+                .take(n)
+                .map(|x| field::as_bool(*x))
+                .collect())
+        }
+    }
+}
+
+/// `mesh` without the elements of `domain` flagged in `remove`, as Delete Geometry leaves it.
+fn kept_without(mesh: &Rc<Mesh>, remove: &[bool], domain: &str, mode: &str) -> R<In> {
+    let out = match delete(&mesh.mesh, remove, domain, mode).map_err(failed)? {
+        None => mesh.clone(),
+        Some(kept) => Rc::new(Mesh { mesh: kept, matrix: mesh.matrix, materials: mesh.materials.clone() }),
+    };
+    Ok(In::Value(Const::Geometry(Geometry::Mesh(out))))
+}
+
 pub fn adapt_domain(m: &IndexedMesh, from: &str, to: &str, f: &field::F, data_type: &str) -> R<field::F> {
     let from_n = domain_size(m, from);
     let f = if f.n == 1 && from_n != 1 {
@@ -990,22 +1018,18 @@ pub fn run(eval: &Eval, node: &Rc<Node>) -> R<Outputs> {
             let mesh = eval.mesh(node, "Geometry")?;
             let domain = node.attr_text("domain").unwrap_or_else(|| "POINT".into()).to_uppercase();
             let mode = node.attr_text("mode").unwrap_or_else(|| "ALL".into()).to_uppercase();
-            let at = domain_points(&mesh.mesh, &domain)?;
-            let chosen: Vec<bool> = match node.input("Selection", 0) {
-                None => vec![true; at.len()],
-                Some(v) => field::evaluate_on_mesh(eval, v, &mesh.mesh, &domain)?
-                    .component(0)
-                    .iter()
-                    .cycle()
-                    .take(at.len())
-                    .map(|x| field::as_bool(*x))
-                    .collect(),
-            };
-            let out = match delete(&mesh.mesh, &chosen, &domain, &mode).map_err(failed)? {
-                None => mesh,
-                Some(kept) => Rc::new(Mesh { mesh: kept, matrix: mesh.matrix, materials: mesh.materials.clone() }),
-            };
-            Ok(vec![("geometry".into(), In::Value(Const::Geometry(Geometry::Mesh(out))))])
+            let chosen = selected(eval, node, &mesh, &domain)?;
+            Ok(vec![("geometry".into(), kept_without(&mesh, &chosen, &domain, &mode)?)])
+        }
+        "GeometryNodeSeparateGeometry" => {
+            let mesh = eval.mesh(node, "Geometry")?;
+            let domain = node.attr_text("domain").unwrap_or_else(|| "POINT".into()).to_uppercase();
+            let chosen = selected(eval, node, &mesh, &domain)?;
+            let not_chosen: Vec<bool> = chosen.iter().map(|c| !c).collect();
+            Ok(vec![
+                ("selection".into(), kept_without(&mesh, &not_chosen, &domain, "ALL")?),
+                ("inverted".into(), kept_without(&mesh, &chosen, &domain, "ALL")?),
+            ])
         }
         "GeometryNodeMergeByDistance" => {
             if !matches!(node.menu("Mode", "mode").as_str(), "" | "all") {

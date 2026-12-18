@@ -300,7 +300,7 @@ impl<'a> Ctx<'a> {
                     .collect();
                 one(F { dim: 1, n, d })
             }
-            "GeometryNodeSplineParameter" | "GeometryNodeInputNormal" => {
+            "GeometryNodeSplineParameter" | "GeometryNodeInputNormal" | "GeometryNodeInputTangent" => {
                 let read = |name: &str, width: usize| -> R<F> {
                     match self.attrs.iter().find(|a| a.name == name).map(|a| (&a.values, a.width)) {
                         Some((Values::Float(v), w)) if w == width => {
@@ -309,7 +309,9 @@ impl<'a> Ctx<'a> {
                         _ => unsupported(format!("{} outside a curve", node.kind)),
                     }
                 };
-                if node.kind == "GeometryNodeInputNormal" {
+                if node.kind == "GeometryNodeInputTangent" {
+                    Ok(vec![("tangent".to_string(), read("__tangent", 3)?)])
+                } else if node.kind == "GeometryNodeInputNormal" {
                     match self.mesh {
                         Some(m) => Ok(vec![("normal".to_string(), super::mesh::normals(m, self.domain)?)]),
                         None => Ok(vec![("normal".to_string(), read("__normal", 3)?)]),
@@ -339,6 +341,105 @@ impl<'a> Ctx<'a> {
                     super::mesh::adapt_domain(m, &source, self.domain, &on, &data_type)?
                 })
             }
+            "GeometryNodeInputMeshEdgeVertices" => {
+                let Some(m) = self.mesh else { return unsupported("GeometryNodeInputMeshEdgeVertices outside a mesh") };
+                let at = |side: usize| -> Vec<usize> { m.edges.iter().map(|e| e[side]).collect() };
+                let index =
+                    |side: usize| F { dim: 1, n: m.edges.len(), d: at(side).iter().map(|v| *v as f32).collect() };
+                let position = |side: usize| F {
+                    dim: 3,
+                    n: m.edges.len(),
+                    d: at(side).iter().flat_map(|v| m.positions[*v].map(|x| x as f32)).collect(),
+                };
+                let edge = |f: F| {
+                    if self.domain == "EDGE" {
+                        Ok(f)
+                    } else {
+                        super::mesh::adapt_domain(m, "EDGE", self.domain, &f, "FLOAT")
+                    }
+                };
+                Ok(vec![
+                    ("vertex_index_1".to_string(), edge(index(0))?),
+                    ("vertex_index_2".to_string(), edge(index(1))?),
+                    ("position_1".to_string(), edge(position(0))?),
+                    ("position_2".to_string(), edge(position(1))?),
+                ])
+            }
+            "GeometryNodeSampleIndex" => {
+                let source = self.eval.mesh(node, "Geometry")?;
+                let domain = node.attr_text("domain").unwrap_or_else(|| "POINT".into()).to_uppercase();
+                let data_type = node.attr_text("data_type").unwrap_or_else(|| "FLOAT".into()).to_uppercase();
+                let value = match node.input("Value", 0) {
+                    Some(v) => convert(&evaluate_on_mesh(self.eval, v, &source.mesh, &domain)?, &data_type)?,
+                    None => F::scalar(0.0),
+                };
+                let index = scalar("Index", 0.0)?;
+                let size = super::mesh::domain_size(&source.mesh, &domain) as i64;
+                let clamp = node.flag("clamp", false);
+                let n = index.n.max(self.len());
+                let mut d = Vec::with_capacity(n * value.dim);
+                for i in 0..n {
+                    let at = index.at(i, 0) as i64;
+                    let at = if clamp { at.clamp(0, (size - 1).max(0)) } else { at };
+                    let valid = (0..size).contains(&at);
+                    d.extend((0..value.dim).map(|k| if valid { value.at(at as usize, k) } else { 0.0 }));
+                }
+                Ok(vec![("value".to_string(), F { dim: value.dim, n, d })])
+            }
+            "GeometryNodeSampleNearest" => {
+                let source = self.eval.mesh(node, "Geometry")?;
+                let m = &source.mesh;
+                let domain = node.attr_text("domain").unwrap_or_else(|| "POINT".into()).to_uppercase();
+                let at = self.get(node, "Sample Position", self.position())?;
+                let at = at.as_vector();
+                let n = self.len().max(at.n);
+                let samples: Vec<[f32; 3]> = (0..n).map(|i| [at.at(i, 0), at.at(i, 1), at.at(i, 2)]).collect();
+                let positions: Vec<[f32; 3]> = m.positions.iter().map(|p| p.map(|x| x as f32)).collect();
+                let nearest = |distances: &mut dyn Iterator<Item = f32>| {
+                    let mut best = (f32::INFINITY, 0usize);
+                    for (j, d) in distances.enumerate() {
+                        if d < best.0 {
+                            best = (d, j);
+                        }
+                    }
+                    best.1 as f32
+                };
+                let squared = |a: [f32; 3], b: [f32; 3]| (0..3).map(|k| (a[k] - b[k]) * (a[k] - b[k])).sum::<f32>();
+                let d: Vec<f32> = match domain.as_str() {
+                    "POINT" => {
+                        samples.iter().map(|p| nearest(&mut positions.iter().map(|v| squared(*v, *p)))).collect()
+                    }
+                    "EDGE" => samples
+                        .iter()
+                        .map(|p| {
+                            nearest(&mut m.edges.iter().map(|[a, b]| {
+                                let (l1, l2) = (positions[*a], positions[*b]);
+                                let u = [0, 1, 2].map(|k| l2[k] - l1[k]);
+                                let h = [0, 1, 2].map(|k| p[k] - l1[k]);
+                                let lambda = (u[0] * h[0] + u[1] * h[1] + u[2] * h[2])
+                                    / (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+                                let on = if lambda <= 0.0 {
+                                    l1
+                                } else if lambda >= 1.0 {
+                                    l2
+                                } else {
+                                    [0, 1, 2].map(|k| l1[k] + u[k] * lambda)
+                                };
+                                squared(on, *p)
+                            }))
+                        })
+                        .collect(),
+                    "FACE" => {
+                        let q: Vec<[f64; 3]> = samples.iter().map(|p| p.map(f64::from)).collect();
+                        let hit =
+                            crate::indexed::sample::nearest_surface(&m.positions, &m.face_sizes, &m.corner_verts, &q)
+                                .map_err(Error::Unsupported)?;
+                        hit.faces.iter().map(|f| *f as f32).collect()
+                    }
+                    other => return unsupported(format!("GeometryNodeSampleNearest on the {other} domain")),
+                };
+                Ok(vec![("index".to_string(), F { dim: 1, n: d.len(), d })])
+            }
             "GeometryNodeProximity" => {
                 let target = self.eval.mesh(node, "Geometry")?;
                 let element = node.attr_text("target_element").unwrap_or_else(|| "FACES".into());
@@ -359,7 +460,7 @@ impl<'a> Ctx<'a> {
                 let samples: Vec<[f32; 3]> = (0..self.len()).map(|i| [at.at(i, 0), at.at(i, 1), at.at(i, 2)]).collect();
                 let on_target: Vec<[f32; 3]> = target.mesh.positions.iter().map(|p| p.map(|x| x as f32)).collect();
                 let value = match node.input("Value", 0) {
-                    Some(v) => evaluate_on(self.eval, v, &on_target, &target.mesh.attributes, "POINT")?,
+                    Some(v) => evaluate_on_mesh(self.eval, v, &target.mesh, "POINT")?,
                     None => F::scalar(0.0),
                 };
                 let dim = value.dim;

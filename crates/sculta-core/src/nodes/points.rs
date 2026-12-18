@@ -596,7 +596,7 @@ pub fn sample_curve(
 /// The hidden point attributes of a curve's POLY points that `Spline Parameter` (factor, length by arc length, index in the spline) and
 /// `Input Normal` (the evaluated normals) read.
 pub fn curve_context(curves: &Curves) -> Vec<Attribute> {
-    let (mut factor, mut length, mut index, mut normal) = (vec![], vec![], vec![], vec![]);
+    let (mut factor, mut length, mut index, mut normal, mut tangent) = (vec![], vec![], vec![], vec![], vec![]);
     for s in 0..curves.count() {
         let (a, b) = (curves.offsets[s], curves.offsets[s + 1]);
         let points = &curves.pos[a..b];
@@ -613,6 +613,7 @@ pub fn curve_context(curves: &Curves) -> Vec<Attribute> {
             length.push(along[i]);
             index.push(i as f32);
             normal.extend(normals[i]);
+            tangent.extend(tangents[i]);
         }
     }
     let mut context = vec![
@@ -620,6 +621,7 @@ pub fn curve_context(curves: &Curves) -> Vec<Attribute> {
         attribute("__spline_length", "POINT", 1, length),
         attribute("__spline_index", "POINT", 1, index),
         attribute("__normal", "POINT", 3, normal),
+        attribute("__tangent", "POINT", 3, tangent),
     ];
     if !curves.radius.is_empty() {
         context.push(attribute("radius", "POINT", 1, curves.radius.clone()));
