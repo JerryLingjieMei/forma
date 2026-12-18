@@ -316,7 +316,7 @@ impl<'a> Ctx<'a> {
             "astype" => {
                 let x = scalar("value", 0.0)?;
                 match node.attr_text("dtype").as_deref() {
-                    Some("float") | Some("vector") | None => one(x),
+                    Some("float") | Some("vector") | Some("color") | None => one(x),
                     Some("bool") => one(map1(&x, |v| as_bool(v) as i32 as f32)),
                     Some("int") => one(map1(&x, f32::trunc)),
                     Some(other) => unsupported(format!("field astype {other}")),
