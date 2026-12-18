@@ -59,14 +59,13 @@ pub fn type_error<T>(what: impl Into<String>) -> R<T> {
     Err(Error::Type(what.into()))
 }
 
-/// A mesh object's geometry: its mesh, world matrix, material slots (the host's material ids) and the numeric custom
-/// properties of its mesh data, all of which a node that edits the mesh carries.
+/// A mesh object's geometry: its mesh, world matrix and material slots (the host's material ids), which a node that
+/// edits the mesh carries. The custom properties of the mesh data are not part of it: Blender's geometry set holds none.
 #[derive(Clone)]
 pub struct Mesh {
     pub mesh: IndexedMesh,
     pub matrix: Matrix,
     pub materials: Vec<i64>,
-    pub props: Vec<(String, f64)>,
 }
 
 impl Default for Mesh {
@@ -77,7 +76,7 @@ impl Default for Mesh {
 
 impl Mesh {
     pub fn new(mesh: IndexedMesh) -> Self {
-        Mesh { mesh, matrix: crate::indexed::ops::IDENTITY, materials: vec![], props: vec![] }
+        Mesh { mesh, matrix: crate::indexed::ops::IDENTITY, materials: vec![] }
     }
 
     /// A mesh primitive node's mesh: one empty material slot (`-1`), as Blender's primitives ensure one.
@@ -155,7 +154,11 @@ impl Node {
 
     /// The input `name` (its `index`-th socket of that name), absent when not given or given as `None`.
     pub fn input(&self, name: &str, index: usize) -> Option<&In> {
-        self.inputs.iter().find(|(n, i, _)| n == name && *i == index).map(|(_, _, v)| v).filter(|v| !matches!(v, In::Value(Const::None)))
+        self.inputs
+            .iter()
+            .find(|(n, i, _)| n == name && *i == index)
+            .map(|(_, _, v)| v)
+            .filter(|v| !matches!(v, In::Value(Const::None)))
     }
 
     pub fn attr(&self, name: &str) -> Option<&In> {
@@ -177,7 +180,12 @@ impl Node {
 
     /// A menu of a node: its `socket` input (Blender 5.2) or its `attr` property, lower case with spaces as underscores.
     pub fn menu(&self, socket: &str, attr: &str) -> String {
-        self.input(socket, 0).and_then(as_text).or_else(|| self.attr_text(attr)).unwrap_or_default().to_lowercase().replace(' ', "_")
+        self.input(socket, 0)
+            .and_then(as_text)
+            .or_else(|| self.attr_text(attr))
+            .unwrap_or_default()
+            .to_lowercase()
+            .replace(' ', "_")
     }
 
     fn required(&self, name: &str) -> R<&In> {
@@ -206,7 +214,14 @@ pub struct Eval {
 pub fn produces(kind: &str) -> bool {
     matches!(
         kind,
-        "GeometryNodeCurvePrimitiveCircle" | "GeometryNodeCurvePrimitiveLine" | "GeometryNodeCurvePrimitiveQuadrilateral" | "GeometryNodeCurveStar" | "GeometryNodeCurveQuadraticBezier" | "GeometryNodeMeshUVSphere" | "GeometryNodeMeshLine" | "GeometryNodeMeshGrid"
+        "GeometryNodeCurvePrimitiveCircle"
+            | "GeometryNodeCurvePrimitiveLine"
+            | "GeometryNodeCurvePrimitiveQuadrilateral"
+            | "GeometryNodeCurveStar"
+            | "GeometryNodeCurveQuadraticBezier"
+            | "GeometryNodeMeshUVSphere"
+            | "GeometryNodeMeshLine"
+            | "GeometryNodeMeshGrid"
     )
 }
 
@@ -214,7 +229,11 @@ pub fn produces(kind: &str) -> bool {
 pub fn is_geometry_node(kind: &str) -> bool {
     matches!(
         kind,
-        "GeometryNodeObjectInfo" | "GeometryNodeRealizeInstances" | "GeometryNodeJoinGeometry" | "GeometryNodeSetPosition" | "GeometryNodeTransform"
+        "GeometryNodeObjectInfo"
+            | "GeometryNodeRealizeInstances"
+            | "GeometryNodeJoinGeometry"
+            | "GeometryNodeSetPosition"
+            | "GeometryNodeTransform"
     ) || geometry::holds(kind)
         || points::holds(kind)
         || mesh::holds(kind)
@@ -241,10 +260,18 @@ impl Eval {
     /// field output).
     pub fn resolve(&self, v: &In) -> R<In> {
         match v {
-            In::Node(n) if is_geometry_node(&n.kind) && !(n.kind == "GeometryNodeSwitch" && !self.switches_geometry(n)?) => Ok(self.run(n)?[0].1.clone()),
+            In::Node(n)
+                if is_geometry_node(&n.kind) && !(n.kind == "GeometryNodeSwitch" && !self.switches_geometry(n)?) =>
+            {
+                Ok(self.run(n)?[0].1.clone())
+            }
             In::Output(n, socket) if is_geometry_node(&n.kind) => {
                 let outputs = self.run(n)?;
-                outputs.iter().find(|(s, _)| s == socket).map(|(_, v)| v.clone()).ok_or_else(|| Error::Value(format!("{} has no output {socket}", n.kind)))
+                outputs
+                    .iter()
+                    .find(|(s, _)| s == socket)
+                    .map(|(_, v)| v.clone())
+                    .ok_or_else(|| Error::Value(format!("{} has no output {socket}", n.kind)))
             }
             other => Ok(other.clone()),
         }
@@ -328,16 +355,27 @@ impl Eval {
                     In::Value(Const::Geometry(Geometry::Mesh(m))) if m.matrix != crate::indexed::ops::IDENTITY => {
                         let relative = node.attr_text("transform_space").as_deref() == Some("RELATIVE");
                         let mesh = if relative { mesh::baked(&m) } else { m.mesh.clone() };
-                        In::Value(Const::Geometry(Geometry::Mesh(Rc::new(Mesh { mesh, matrix: crate::indexed::ops::IDENTITY, materials: m.materials.clone(), props: m.props.clone() }))))
+                        In::Value(Const::Geometry(Geometry::Mesh(Rc::new(Mesh {
+                            mesh,
+                            matrix: crate::indexed::ops::IDENTITY,
+                            materials: m.materials.clone(),
+                        }))))
                     }
                     other => other,
                 };
                 let vector = |x: f64| In::Value(Const::Vector(vec![x; 3]));
-                Ok(vec![("geometry".into(), object), ("transform".into(), In::Value(Const::None)), ("location".into(), vector(0.0)), ("rotation".into(), vector(0.0)), ("scale".into(), vector(1.0))])
+                Ok(vec![
+                    ("geometry".into(), object),
+                    ("transform".into(), In::Value(Const::None)),
+                    ("location".into(), vector(0.0)),
+                    ("rotation".into(), vector(0.0)),
+                    ("scale".into(), vector(1.0)),
+                ])
             }
             "GeometryNodeRealizeInstances" => one(mesh::realize_geometry(&self.geometry(node, "Geometry")?)?),
             "GeometryNodeSwitch" => {
-                let chosen = field::as_bool(field::evaluate_at(self, node.required("Switch")?, &[[0.0; 3]])?.component(0)[0]);
+                let chosen =
+                    field::as_bool(field::evaluate_at(self, node.required("Switch")?, &[[0.0; 3]])?.component(0)[0]);
                 Ok(vec![("output".into(), self.resolve(node.required(if chosen { "True" } else { "False" })?)?)])
             }
             "GeometryNodeJoinGeometry" => {
@@ -355,10 +393,12 @@ impl Eval {
                 Geometry::Mesh(source) => {
                     let mut out = (*source).clone();
                     let points: Vec<[f32; 3]> = out.mesh.positions.iter().map(|p| p.map(|x| x as f32)).collect();
-                    let c = field::Ctx::new(self, &points, &out.mesh.attributes, "POINT");
+                    let c = field::Ctx::new(self, &points, &out.mesh.attributes, "POINT").on_mesh(&out.mesh);
                     let chosen = field::selection(node.input("Selection", 0), &c, points.len())?;
-                    let position = node.input("Position", 0).map(|v| c.eval(v)).transpose()?.map(|f| f.as_vector().into_owned());
-                    let offset = node.input("Offset", 0).map(|v| c.eval(v)).transpose()?.map(|f| f.as_vector().into_owned());
+                    let position =
+                        node.input("Position", 0).map(|v| c.eval(v)).transpose()?.map(|f| f.as_vector().into_owned());
+                    let offset =
+                        node.input("Offset", 0).map(|v| c.eval(v)).transpose()?.map(|f| f.as_vector().into_owned());
                     drop(c);
                     for (i, p) in out.mesh.positions.iter_mut().enumerate() {
                         if !chosen[i] {
@@ -381,7 +421,11 @@ impl Eval {
                 if node.input("Mode", 0).and_then(as_text).is_some_and(|m| m != "Components") {
                     return unsupported("GeometryNodeTransform mode");
                 }
-                let m = mesh::loc_rot_scale(self.vector(node, "Translation", [0.0; 3])?, self.vector(node, "Rotation", [0.0; 3])?, self.vector(node, "Scale", [1.0; 3])?);
+                let m = mesh::loc_rot_scale(
+                    self.vector(node, "Translation", [0.0; 3])?,
+                    self.vector(node, "Rotation", [0.0; 3])?,
+                    self.vector(node, "Scale", [1.0; 3])?,
+                );
                 match self.geometry(node, "Geometry")? {
                     Geometry::Curves(source) => {
                         let mut moved = (*source).clone();

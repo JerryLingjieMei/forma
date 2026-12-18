@@ -4,7 +4,7 @@
 //! or one value everywhere.
 
 use super::{as_text, noise, type_error, unsupported, voronoi, Const, Error, Eval, In, Node, R};
-use crate::indexed::{Attribute, Values};
+use crate::indexed::{Attribute, IndexedMesh, Values};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -21,6 +21,10 @@ pub struct F {
 impl F {
     pub fn scalar(x: f32) -> F {
         F { dim: 1, n: 1, d: vec![x] }
+    }
+
+    pub fn splat(x: f32) -> F {
+        F::vector([x; 3])
     }
 
     pub fn vector(x: [f32; 3]) -> F {
@@ -56,12 +60,19 @@ pub struct Ctx<'a> {
     pub points: &'a [[f32; 3]],
     pub attrs: &'a [Attribute],
     pub domain: &'a str,
+    /// The mesh the elements belong to, for the fields of its topology (the normal).
+    pub mesh: Option<&'a IndexedMesh>,
     memo: RefCell<HashMap<usize, Vec<(String, F)>>>,
 }
 
 impl<'a> Ctx<'a> {
     pub fn new(eval: &'a Eval, points: &'a [[f32; 3]], attrs: &'a [Attribute], domain: &'a str) -> Self {
-        Ctx { eval, points, attrs, domain, memo: RefCell::new(HashMap::new()) }
+        Ctx { eval, points, attrs, domain, mesh: None, memo: RefCell::new(HashMap::new()) }
+    }
+
+    pub fn on_mesh(mut self, mesh: &'a IndexedMesh) -> Self {
+        self.mesh = Some(mesh);
+        self
     }
 
     /// The field or constant `v` here.
@@ -70,7 +81,11 @@ impl<'a> Ctx<'a> {
             In::Node(n) => self.first(&n),
             In::Output(n, socket) => {
                 let outputs = self.outputs(&n)?;
-                outputs.into_iter().find(|(s, _)| *s == socket).map(|(_, f)| f).ok_or_else(|| Error::Value(format!("{} has no output {socket}", n.kind)))
+                outputs
+                    .into_iter()
+                    .find(|(s, _)| *s == socket)
+                    .map(|(_, f)| f)
+                    .ok_or_else(|| Error::Value(format!("{} has no output {socket}", n.kind)))
             }
             other => constant(&other),
         }
@@ -119,7 +134,10 @@ impl<'a> Ctx<'a> {
         let one = |f: F| Ok(vec![(String::new(), f)]);
         let scalar = |name: &str, d: f32| self.get(node, name, F::scalar(d));
         match node.kind.as_str() {
-            "ContextualMath" | "ShaderNodeMath" => one(math(&node.attr_text("operation").unwrap_or_else(|| "ADD".into()), &self.operands(node, "Value", 3)?)?),
+            "ContextualMath" | "ShaderNodeMath" => one(math(
+                &node.attr_text("operation").unwrap_or_else(|| "ADD".into()),
+                &self.operands(node, "Value", 3)?,
+            )?),
             "ShaderNodeVectorMath" => {
                 let op = node.attr_text("operation").unwrap_or_else(|| "ADD".into());
                 let mut x = self.operands(node, "Vector", 3)?;
@@ -131,7 +149,12 @@ impl<'a> Ctx<'a> {
             "ShaderNodeClamp" => {
                 let (value, low, high) = (scalar("Value", 0.0)?, scalar("Min", 0.0)?, scalar("Max", 1.0)?);
                 let range = node.attr_text("clamp_type").as_deref() == Some("RANGE");
-                one(zip3(&value, &low, &high, |v, lo, hi| if range { v.clamp(lo.min(hi), lo.max(hi)) } else { v.max(lo).min(hi) }))
+                one(zip3(
+                    &value,
+                    &low,
+                    &high,
+                    |v, lo, hi| if range { v.clamp(lo.min(hi), lo.max(hi)) } else { v.max(lo).min(hi) },
+                ))
             }
             "ContextualCombineXYZ" | "ShaderNodeCombineXYZ" => {
                 let parts: Vec<F> = ["X", "Y", "Z"].iter().map(|n| scalar(n, 0.0)).collect::<R<_>>()?;
@@ -144,7 +167,11 @@ impl<'a> Ctx<'a> {
             }
             "ShaderNodeSeparateXYZ" => {
                 let v = scalar("Vector", 0.0)?.as_vector().into_owned();
-                Ok(["x", "y", "z"].iter().enumerate().map(|(k, n)| (n.to_string(), F { dim: 1, n: v.n, d: (0..v.n).map(|i| v.at(i, k)).collect() })).collect())
+                Ok(["x", "y", "z"]
+                    .iter()
+                    .enumerate()
+                    .map(|(k, n)| (n.to_string(), F { dim: 1, n: v.n, d: (0..v.n).map(|i| v.at(i, k)).collect() }))
+                    .collect())
             }
             "ContextualMapRange" | "ShaderNodeMapRange" => one(self.map_range(node)?),
             "ShaderNodeVectorRotate" => {
@@ -152,20 +179,36 @@ impl<'a> Ctx<'a> {
                     return unsupported("ShaderNodeVectorRotate rotation_type");
                 }
                 let get = |n: &str| self.get(node, n, F::vector([0.0; 3]));
-                one(vector_rotate_euler(&get("Vector")?, &get("Center")?, &get("Rotation")?, node.flag("invert", false)))
+                one(vector_rotate_euler(
+                    &get("Vector")?,
+                    &get("Center")?,
+                    &get("Rotation")?,
+                    node.flag("invert", false),
+                ))
             }
             "GeometryNodeInputNamedAttribute" => {
-                let name = node.input("Name", 0).and_then(as_text).ok_or_else(|| Error::Type("a named attribute is named by text".into()))?;
+                let name = node
+                    .input("Name", 0)
+                    .and_then(as_text)
+                    .ok_or_else(|| Error::Type("a named attribute is named by text".into()))?;
                 match self.attrs.iter().find(|a| a.name == name) {
                     None => Ok(vec![("attribute".to_string(), F::scalar(0.0)), ("exists".to_string(), F::scalar(0.0))]),
-                    Some(a) if a.domain != self.domain => unsupported(format!("GeometryNodeInputNamedAttribute of a {} attribute in the {} domain", a.domain, self.domain)),
+                    Some(a) if a.domain != self.domain => unsupported(format!(
+                        "GeometryNodeInputNamedAttribute of a {} attribute in the {} domain",
+                        a.domain, self.domain
+                    )),
                     Some(a) if a.width == 1 || a.width == 3 => {
                         let d: Vec<f32> = match &a.values {
                             Values::Float(v) => v.clone(),
                             Values::Int(v) => v.iter().map(|x| *x as f32).collect(),
                             Values::Bool(v) => v.iter().map(|x| *x as u8 as f32).collect(),
                         };
-                        Ok(vec![("attribute".to_string(), F { dim: a.width, n: d.len() / a.width, d }), ("exists".to_string(), F::scalar(1.0))])
+                        let read = F { dim: a.width, n: d.len() / a.width, d };
+                        let read = match node.attr_text("data_type") {
+                            Some(t) => convert(&read, &t.to_uppercase())?,
+                            None => read,
+                        };
+                        Ok(vec![("attribute".to_string(), read), ("exists".to_string(), F::scalar(1.0))])
                     }
                     Some(_) => unsupported("GeometryNodeInputNamedAttribute of this attribute"),
                 }
@@ -175,17 +218,26 @@ impl<'a> Ctx<'a> {
             "ShaderNodeTexVoronoi" => self.voronoi(node),
             "ContextualMixRGB" | "ShaderNodeMix" => {
                 let blend = node.attr_text("blend_type").unwrap_or_else(|| "MIX".into());
-                let data_type = node.attr_text("data_type");
-                if blend != "MIX" || data_type.as_deref().is_some_and(|t| t != "RGBA") {
-                    return unsupported(format!("{} {blend} {}", node.kind, data_type.unwrap_or_default()));
+                let data_type = node.attr_text("data_type").unwrap_or_else(|| "RGBA".into());
+                if blend != "MIX" || !matches!(data_type.as_str(), "FLOAT" | "VECTOR" | "RGBA") {
+                    return unsupported(format!("{} {blend} {data_type}", node.kind));
                 }
-                let get = |n: &str, d: f32| self.get(node, n, F::vector([d; 3]));
-                let (factor, a, b) = (get("Factor", 0.5)?, get("A", 0.5)?, get("B", 0.5)?);
+                let (shape, colour) = if data_type == "FLOAT" {
+                    (F::scalar as fn(f32) -> F, 0.0)
+                } else {
+                    (F::splat as fn(f32) -> F, if data_type == "RGBA" { 0.5 } else { 0.0 })
+                };
+                let get = |n: &str, d: f32| self.get(node, n, shape(d));
+                let (factor, a, b) = (self.get(node, "Factor", F::scalar(0.5))?, get("A", colour)?, get("B", colour)?);
                 let (clamp_factor, clamp_result) = (node.flag("clamp_factor", true), node.flag("clamp_result", false));
                 let mixed = zip3(&factor, &a, &b, |f, a, b| {
                     let f = if clamp_factor { f.clamp(0.0, 1.0) } else { f };
                     let r = a * (1.0 - f) + b * f;
-                    if clamp_result { r.clamp(0.0, 1.0) } else { r }
+                    if clamp_result {
+                        r.clamp(0.0, 1.0)
+                    } else {
+                        r
+                    }
                 });
                 Ok(vec![("result".to_string(), mixed.clone()), (String::new(), mixed)])
             }
@@ -208,7 +260,17 @@ impl<'a> Ctx<'a> {
                 let factor = scalar("Factor", 1.0)?;
                 let vector = self.get(node, "Vector", F::vector([0.0; 3]))?.as_vector().into_owned();
                 let n = rotation.n.max(factor.n).max(vector.n);
-                let d = (0..n).flat_map(|i| super::points::align_euler_to_vector([0, 1, 2].map(|k| rotation.at(i, k)), factor.at(i, 0), [0, 1, 2].map(|k| vector.at(i, k)), axis, pivot)).collect();
+                let d = (0..n)
+                    .flat_map(|i| {
+                        super::points::align_euler_to_vector(
+                            [0, 1, 2].map(|k| rotation.at(i, k)),
+                            factor.at(i, 0),
+                            [0, 1, 2].map(|k| vector.at(i, k)),
+                            axis,
+                            pivot,
+                        )
+                    })
+                    .collect();
                 Ok(vec![("rotation".to_string(), F { dim: 3, n, d })])
             }
             "GeometryNodeSampleCurve" => self.sample_curve(node),
@@ -236,17 +298,28 @@ impl<'a> Ctx<'a> {
             "GeometryNodeSplineParameter" | "GeometryNodeInputNormal" => {
                 let read = |name: &str, width: usize| -> R<F> {
                     match self.attrs.iter().find(|a| a.name == name).map(|a| (&a.values, a.width)) {
-                        Some((Values::Float(v), w)) if w == width => Ok(F { dim: width, n: v.len() / width, d: v.clone() }),
+                        Some((Values::Float(v), w)) if w == width => {
+                            Ok(F { dim: width, n: v.len() / width, d: v.clone() })
+                        }
                         _ => unsupported(format!("{} outside a curve", node.kind)),
                     }
                 };
                 if node.kind == "GeometryNodeInputNormal" {
-                    Ok(vec![("normal".to_string(), read("__normal", 3)?)])
+                    match self.mesh {
+                        Some(m) => Ok(vec![("normal".to_string(), super::mesh::normals(m, self.domain)?)]),
+                        None => Ok(vec![("normal".to_string(), read("__normal", 3)?)]),
+                    }
                 } else {
-                    Ok(vec![("factor".to_string(), read("__spline_factor", 1)?), ("length".to_string(), read("__spline_length", 1)?), ("index".to_string(), read("__spline_index", 1)?)])
+                    Ok(vec![
+                        ("factor".to_string(), read("__spline_factor", 1)?),
+                        ("length".to_string(), read("__spline_length", 1)?),
+                        ("index".to_string(), read("__spline_index", 1)?),
+                    ])
                 }
             }
-            "GeometryNodeInputIndex" => one(F { dim: 1, n: self.len(), d: (0..self.len()).map(|i| i as f32).collect() }),
+            "GeometryNodeInputIndex" => {
+                one(F { dim: 1, n: self.len(), d: (0..self.len()).map(|i| i as f32).collect() })
+            }
             "GeometryNodeProximity" => {
                 let target = self.eval.mesh(node, "Geometry")?;
                 let element = node.attr_text("target_element").unwrap_or_else(|| "FACES".into());
@@ -271,9 +344,18 @@ impl<'a> Ctx<'a> {
                     None => F::scalar(0.0),
                 };
                 let dim = value.dim;
-                let flat: Vec<f32> = (0..on_target.len()).flat_map(|i| (0..dim).map(move |k| (i, k))).map(|(i, k)| value.at(i, k)).collect();
-                let sampled = super::mesh::sample_surface(&target.mesh, &flat, dim, &samples)?;
-                Ok(vec![("value".to_string(), F { dim, n: samples.len(), d: sampled }), ("is_valid".to_string(), F::scalar(1.0))])
+                let flat: Vec<f32> = (0..on_target.len())
+                    .flat_map(|i| (0..dim).map(move |k| (i, k)))
+                    .map(|(i, k)| value.at(i, k))
+                    .collect();
+                let mut sampled = super::mesh::sample_surface(&target.mesh, &flat, dim, &samples)?;
+                if node.attr_text("data_type").as_deref() == Some("INT") {
+                    sampled.iter_mut().for_each(|x| *x = (*x + 0.5).floor());
+                }
+                Ok(vec![
+                    ("value".to_string(), F { dim, n: samples.len(), d: sampled }),
+                    ("is_valid".to_string(), F::scalar(1.0)),
+                ])
             }
             "GeometryNodeSwitch" => {
                 let (s, f, t) = (scalar("Switch", 0.0)?, scalar("False", 0.0)?, scalar("True", 0.0)?);
@@ -287,11 +369,17 @@ impl<'a> Ctx<'a> {
             }
             "GeometryNodeInputPosition" => one(self.position()),
             "GeometryNodeImageTexture" => {
-                if node.attr_text("extension").as_deref() != Some("CLIP") || node.attr_text("interpolation").as_deref().is_some_and(|i| i != "Linear") {
+                if node.attr_text("extension").as_deref() != Some("CLIP")
+                    || node.attr_text("interpolation").as_deref().is_some_and(|i| i != "Linear")
+                {
                     return unsupported("GeometryNodeImageTexture beyond linear interpolation with the CLIP extension");
                 }
-                let (Some(image), Some(vector)) = (node.input("Image", 0), node.input("Vector", 0)) else { return unsupported("GeometryNodeImageTexture without an image and a vector") };
-                let In::Value(Const::Image(image)) = image else { return type_error("GeometryNodeImageTexture: Image is not an image") };
+                let (Some(image), Some(vector)) = (node.input("Image", 0), node.input("Vector", 0)) else {
+                    return unsupported("GeometryNodeImageTexture without an image and a vector");
+                };
+                let In::Value(Const::Image(image)) = image else {
+                    return type_error("GeometryNodeImageTexture: Image is not an image");
+                };
                 let uv = self.eval(vector)?.as_vector().into_owned();
                 let alpha = alpha_clipped(image, &(0..uv.n).map(|i| [uv.at(i, 0), uv.at(i, 1)]).collect::<Vec<_>>());
                 Ok(vec![("alpha".to_string(), F { dim: 1, n: uv.n, d: alpha })])
@@ -319,6 +407,7 @@ impl<'a> Ctx<'a> {
                     Some("float") | Some("vector") | Some("color") | None => one(x),
                     Some("bool") => one(map1(&x, |v| as_bool(v) as i32 as f32)),
                     Some("int") => one(map1(&x, f32::trunc)),
+                    Some("color") => one(x.as_vector().into_owned()),
                     Some(other) => unsupported(format!("field astype {other}")),
                 }
             }
@@ -328,18 +417,33 @@ impl<'a> Ctx<'a> {
 
     fn map_range(&self, node: &Node) -> R<F> {
         let get = |n: &str, d: f32| self.get(node, n, F::scalar(d));
-        let (value, from_min, from_max, to_min, to_max, steps) = (get("Value", 0.0)?, get("From Min", 0.0)?, get("From Max", 1.0)?, get("To Min", 0.0)?, get("To Max", 1.0)?, get("Steps", 4.0)?);
+        let (value, from_min, from_max, to_min, to_max, steps) = (
+            get("Value", 0.0)?,
+            get("From Min", 0.0)?,
+            get("From Max", 1.0)?,
+            get("To Min", 0.0)?,
+            get("To Max", 1.0)?,
+            get("Steps", 4.0)?,
+        );
         let kind = node.attr_text("interpolation_type").unwrap_or_else(|| "LINEAR".into());
         let clamp = node.flag("clamp", true);
         let all = [&value, &from_min, &from_max, &to_min, &to_max, &steps];
         let dim = if all.iter().any(|f| f.dim == 3) { 3 } else { 1 };
         let n = all.iter().map(|f| f.n).max().unwrap_or(1);
         let lift = |f: &F| if dim == 3 { f.as_vector().into_owned() } else { f.clone() };
-        let (value, from_min, from_max, to_min, to_max, steps) = (lift(&value), lift(&from_min), lift(&from_max), lift(&to_min), lift(&to_max), lift(&steps));
+        let (value, from_min, from_max, to_min, to_max, steps) =
+            (lift(&value), lift(&from_min), lift(&from_max), lift(&to_min), lift(&to_max), lift(&steps));
         let mut d = Vec::with_capacity(n * dim);
         for i in 0..n {
             for k in 0..dim {
-                let (v, fl, fh, tl, th, st) = (value.at(i, k), from_min.at(i, k), from_max.at(i, k), to_min.at(i, k), to_max.at(i, k), steps.at(i, k));
+                let (v, fl, fh, tl, th, st) = (
+                    value.at(i, k),
+                    from_min.at(i, k),
+                    from_max.at(i, k),
+                    to_min.at(i, k),
+                    to_max.at(i, k),
+                    steps.at(i, k),
+                );
                 let factor = safe_div(v - fl, fh - fl);
                 let clamp_range = |r: f32| if tl > th { r.clamp(th, tl) } else { r.clamp(tl, th) };
                 d.push(match kind.as_str() {
@@ -376,13 +480,29 @@ impl<'a> Ctx<'a> {
     }
 
     fn noise(&self, node: &Node) -> R<Vec<(String, F)>> {
-        let dim = node.attr_text("noise_dimensions").unwrap_or_else(|| "3D".into()).trim_end_matches('D').parse::<usize>().map_err(|_| Error::Value("noise_dimensions".into()))?;
+        let dim = node
+            .attr_text("noise_dimensions")
+            .unwrap_or_else(|| "3D".into())
+            .trim_end_matches('D')
+            .parse::<usize>()
+            .map_err(|_| Error::Value("noise_dimensions".into()))?;
         let get = |n: &str, d: f32| self.get(node, n, F::scalar(d));
         let vector = self.texture_vector(node)?;
         let w = get("W", 0.0)?;
-        let (scale, detail, roughness, lacunarity, offset, gain, distortion) = (get("Scale", 5.0)?, get("Detail", 2.0)?, get("Roughness", 0.5)?, get("Lacunarity", 2.0)?, get("Offset", 0.0)?, get("Gain", 1.0)?, get("Distortion", 0.0)?);
+        let (scale, detail, roughness, lacunarity, offset, gain, distortion) = (
+            get("Scale", 5.0)?,
+            get("Detail", 2.0)?,
+            get("Roughness", 0.5)?,
+            get("Lacunarity", 2.0)?,
+            get("Offset", 0.0)?,
+            get("Gain", 1.0)?,
+            get("Distortion", 0.0)?,
+        );
         let white = node.kind == "ShaderNodeTexWhiteNoise";
-        let n = [vector.n, w.n, scale.n, detail.n, roughness.n, lacunarity.n, offset.n, gain.n, distortion.n].into_iter().max().unwrap_or(1);
+        let n = [vector.n, w.n, scale.n, detail.n, roughness.n, lacunarity.n, offset.n, gain.n, distortion.n]
+            .into_iter()
+            .max()
+            .unwrap_or(1);
         let kind = node.attr_text("noise_type").unwrap_or_else(|| "FBM".into());
         let normalize = node.flag("normalize", true);
         let (mut fac, mut color) = (Vec::with_capacity(n), Vec::with_capacity(3 * n));
@@ -395,36 +515,88 @@ impl<'a> Ctx<'a> {
             let (f, col) = if white {
                 noise::white_noise(dim, p)
             } else {
-                let noise = noise::Noise { dim, kind: kind.clone(), normalize, scale: scale.at(i, 0), detail: detail.at(i, 0), roughness: roughness.at(i, 0), lacunarity: lacunarity.at(i, 0), offset: offset.at(i, 0), gain: gain.at(i, 0), distortion: distortion.at(i, 0) };
+                let noise = noise::Noise {
+                    dim,
+                    kind: kind.clone(),
+                    normalize,
+                    scale: scale.at(i, 0),
+                    detail: detail.at(i, 0),
+                    roughness: roughness.at(i, 0),
+                    lacunarity: lacunarity.at(i, 0),
+                    offset: offset.at(i, 0),
+                    gain: gain.at(i, 0),
+                    distortion: distortion.at(i, 0),
+                };
                 noise.eval(p).map_err(|m| Error::Unsupported(format!("ShaderNodeTexNoise {m}")))?
             };
             fac.push(f);
             color.extend(col);
         }
         let names = if white { ["value", "color"] } else { ["fac", "color"] };
-        Ok(vec![(names[0].to_string(), F { dim: 1, n, d: fac.clone() }), (names[1].to_string(), F { dim: 3, n, d: color }), ("Factor".to_string(), F { dim: 1, n, d: fac })])
+        Ok(vec![
+            (names[0].to_string(), F { dim: 1, n, d: fac.clone() }),
+            (names[1].to_string(), F { dim: 3, n, d: color }),
+            ("Factor".to_string(), F { dim: 1, n, d: fac }),
+        ])
     }
 
     fn voronoi(&self, node: &Node) -> R<Vec<(String, F)>> {
-        let dim = node.attr_text("voronoi_dimensions").unwrap_or_else(|| "3D".into()).trim_end_matches('D').parse::<usize>().map_err(|_| Error::Value("voronoi_dimensions".into()))?;
+        let dim = node
+            .attr_text("voronoi_dimensions")
+            .unwrap_or_else(|| "3D".into())
+            .trim_end_matches('D')
+            .parse::<usize>()
+            .map_err(|_| Error::Value("voronoi_dimensions".into()))?;
         let get = |n: &str, d: f32| self.get(node, n, F::scalar(d));
         let vector = self.texture_vector(node)?;
         let w = get("W", 0.0)?;
-        let (scale, detail, roughness, lacunarity, randomness, exponent, smoothness) = (get("Scale", 5.0)?, get("Detail", 0.0)?, get("Roughness", 0.5)?, get("Lacunarity", 2.0)?, get("Randomness", 1.0)?, get("Exponent", 0.5)?, get("Smoothness", 1.0)?);
-        let n = [vector.n, w.n, scale.n, detail.n, roughness.n, lacunarity.n, randomness.n, exponent.n, smoothness.n].into_iter().max().unwrap_or(1);
+        let (scale, detail, roughness, lacunarity, randomness, exponent, smoothness) = (
+            get("Scale", 5.0)?,
+            get("Detail", 0.0)?,
+            get("Roughness", 0.5)?,
+            get("Lacunarity", 2.0)?,
+            get("Randomness", 1.0)?,
+            get("Exponent", 0.5)?,
+            get("Smoothness", 1.0)?,
+        );
+        let n = [vector.n, w.n, scale.n, detail.n, roughness.n, lacunarity.n, randomness.n, exponent.n, smoothness.n]
+            .into_iter()
+            .max()
+            .unwrap_or(1);
         let feature = node.attr_text("feature").unwrap_or_else(|| "F1".into());
         let metric = node.attr_text("distance").unwrap_or_else(|| "EUCLIDEAN".into());
         let normalize = node.flag("normalize", false);
-        let (mut distance, mut color, mut position, mut w_out) = (Vec::with_capacity(n), Vec::with_capacity(3 * n), Vec::with_capacity(3 * n), Vec::with_capacity(n));
+        let (mut distance, mut color, mut position, mut w_out) =
+            (Vec::with_capacity(n), Vec::with_capacity(3 * n), Vec::with_capacity(3 * n), Vec::with_capacity(n));
         for i in 0..n {
-            let cell = voronoi::Voronoi { dim, feature: feature.clone(), metric: metric.clone(), normalize, scale: scale.at(i, 0), detail: detail.at(i, 0), roughness: roughness.at(i, 0), lacunarity: lacunarity.at(i, 0), randomness: randomness.at(i, 0).clamp(0.0, 1.0), exponent: exponent.at(i, 0), smoothness: smoothness.at(i, 0) };
-            let s = cell.eval([vector.at(i, 0), vector.at(i, 1), vector.at(i, 2)], w.at(i, 0)).map_err(|m| Error::Unsupported(format!("ShaderNodeTexVoronoi {m}")))?;
+            let cell = voronoi::Voronoi {
+                dim,
+                feature: feature.clone(),
+                metric: metric.clone(),
+                normalize,
+                scale: scale.at(i, 0),
+                detail: detail.at(i, 0),
+                roughness: roughness.at(i, 0),
+                lacunarity: lacunarity.at(i, 0),
+                randomness: randomness.at(i, 0).clamp(0.0, 1.0),
+                exponent: exponent.at(i, 0),
+                smoothness: smoothness.at(i, 0),
+            };
+            let s = cell
+                .eval([vector.at(i, 0), vector.at(i, 1), vector.at(i, 2)], w.at(i, 0))
+                .map_err(|m| Error::Unsupported(format!("ShaderNodeTexVoronoi {m}")))?;
             distance.push(s.distance);
             color.extend(s.color);
             position.extend(if dim == 1 { [0.0; 3] } else { [s.position[0], s.position[1], s.position[2]] });
             w_out.push(if dim == 1 { s.position[0] } else { s.position[3] });
         }
-        let outputs = vec![("distance".to_string(), F { dim: 1, n, d: distance.clone() }), ("color".to_string(), F { dim: 3, n, d: color }), ("position".to_string(), F { dim: 3, n, d: position }), ("w".to_string(), F { dim: 1, n, d: w_out }), ("radius".to_string(), F { dim: 1, n, d: distance })];
+        let outputs = vec![
+            ("distance".to_string(), F { dim: 1, n, d: distance.clone() }),
+            ("color".to_string(), F { dim: 3, n, d: color }),
+            ("position".to_string(), F { dim: 3, n, d: position }),
+            ("w".to_string(), F { dim: 1, n, d: w_out }),
+            ("radius".to_string(), F { dim: 1, n, d: distance }),
+        ];
         // A radius feature answers its radius first
         Ok(if feature == "N_SPHERE_RADIUS" { outputs.into_iter().rev().collect() } else { outputs })
     }
@@ -432,7 +604,9 @@ impl<'a> Ctx<'a> {
     fn gradient(&self, node: &Node) -> R<Vec<(String, F)>> {
         let vector = self.texture_vector(node)?;
         let kind = node.attr_text("gradient_type").unwrap_or_else(|| "LINEAR".into());
-        if !["LINEAR", "QUADRATIC", "EASING", "DIAGONAL", "RADIAL", "SPHERICAL", "QUADRATIC_SPHERE"].contains(&kind.as_str()) {
+        if !["LINEAR", "QUADRATIC", "EASING", "DIAGONAL", "RADIAL", "SPHERICAL", "QUADRATIC_SPHERE"]
+            .contains(&kind.as_str())
+        {
             return unsupported(format!("ShaderNodeTexGradient {kind}"));
         }
         let fac: Vec<f32> = (0..vector.n)
@@ -454,13 +628,18 @@ impl<'a> Ctx<'a> {
             })
             .collect();
         let color = fac.iter().flat_map(|f| [*f; 3]).collect();
-        Ok(vec![("fac".to_string(), F { dim: 1, n: vector.n, d: fac.clone() }), ("color".to_string(), F { dim: 3, n: vector.n, d: color }), ("Factor".to_string(), F { dim: 1, n: vector.n, d: fac })])
+        Ok(vec![
+            ("fac".to_string(), F { dim: 1, n: vector.n, d: fac.clone() }),
+            ("color".to_string(), F { dim: 3, n: vector.n, d: color }),
+            ("Factor".to_string(), F { dim: 1, n: vector.n, d: fac }),
+        ])
     }
 
     fn random(&self, node: &Node) -> R<F> {
         let kind = node.attr_text("data_type").unwrap_or_default();
         let get = |n: &str, d: f32| self.get(node, n, F::scalar(d));
-        let (min, max, seed, probability) = (get("Min", 0.0)?, get("Max", 1.0)?, get("Seed", 0.0)?, get("Probability", 0.5)?);
+        let (min, max, seed, probability) =
+            (get("Min", 0.0)?, get("Max", 1.0)?, get("Seed", 0.0)?, get("Probability", 0.5)?);
         let n = self.len();
         // an unlinked ID reads the `id` attribute when the elements carry one, else the element index, as Blender's implicit field does
         let ids: Vec<u32> = match node.input("ID", 0) {
@@ -476,7 +655,14 @@ impl<'a> Ctx<'a> {
         let hash = |i: usize, extra: &[u32]| noise::hash(&[&[seed.at(i, 0) as i32 as u32, ids[i]], extra].concat());
         let unit = |i: usize, extra: &[u32]| noise::uint_to_float_01(hash(i, extra));
         if kind.contains("BOOLEAN") {
-            let d = (0..n).map(|i| f32::from(u8::from(noise::uint_to_float_01(noise::hash(&[ids[i], seed.at(i, 0) as i32 as u32])) <= probability.at(i, 0)))).collect();
+            let d = (0..n)
+                .map(|i| {
+                    f32::from(u8::from(
+                        noise::uint_to_float_01(noise::hash(&[ids[i], seed.at(i, 0) as i32 as u32]))
+                            <= probability.at(i, 0),
+                    ))
+                })
+                .collect();
             return Ok(F { dim: 1, n, d });
         }
         if kind.contains("INT") {
@@ -491,7 +677,11 @@ impl<'a> Ctx<'a> {
                 .collect();
             return Ok(F { dim: 1, n, d });
         }
-        let (dim, (min, max)) = if min.dim == 3 || max.dim == 3 || kind.contains("VECTOR") { (3, (min.as_vector().into_owned(), max.as_vector().into_owned())) } else { (1, (min, max)) };
+        let (dim, (min, max)) = if min.dim == 3 || max.dim == 3 || kind.contains("VECTOR") {
+            (3, (min.as_vector().into_owned(), max.as_vector().into_owned()))
+        } else {
+            (1, (min, max))
+        };
         let d = (0..n)
             .flat_map(|i| (0..dim).map(move |k| (i, k)))
             .map(|(i, k)| {
@@ -515,7 +705,9 @@ impl<'a> Ctx<'a> {
         let part = |k: usize| F { dim: 3, n, d: sampled.iter().flat_map(|s| s.frame[k]).collect() };
         let value = match node.input("Value", 0) {
             None => F::scalar(0.0),
-            Some(_) if curves.nurbs.iter().any(|x| *x) => return unsupported("GeometryNodeSampleCurve Value on a NURBS spline"),
+            Some(_) if curves.nurbs.iter().any(|x| *x) => {
+                return unsupported("GeometryNodeSampleCurve Value on a NURBS spline")
+            }
             Some(v) => {
                 let context = super::points::curve_context(&curves);
                 let at = curves.evaluated();
@@ -531,7 +723,12 @@ impl<'a> Ctx<'a> {
                 F { dim: field.dim, n, d }
             }
         };
-        Ok(vec![("position".to_string(), part(0)), ("tangent".to_string(), part(1)), ("normal".to_string(), part(2)), ("value".to_string(), value)])
+        Ok(vec![
+            ("position".to_string(), part(0)),
+            ("tangent".to_string(), part(1)),
+            ("normal".to_string(), part(2)),
+            ("value".to_string(), value),
+        ])
     }
 }
 
@@ -542,7 +739,9 @@ pub fn constant(v: &In) -> R<F> {
             Const::Bool(b) => Ok(F::scalar(*b as i32 as f32)),
             Const::Int(i) => Ok(F::scalar(*i as f32)),
             Const::Float(x) => Ok(F::scalar(*x as f32)),
-            Const::Vector(items) if (3..=4).contains(&items.len()) => Ok(F::vector([items[0] as f32, items[1] as f32, items[2] as f32])),
+            Const::Vector(items) if (3..=4).contains(&items.len()) => {
+                Ok(F::vector([items[0] as f32, items[1] as f32, items[2] as f32]))
+            }
             Const::Vector(items) => type_error(format!("a vector input has three components, not {}", items.len())),
             Const::None => type_error("a field input is a number or a vector, not NoneType"),
             _ => type_error("a field input is a number or a vector"),
@@ -555,6 +754,23 @@ pub fn constant(v: &In) -> R<F> {
 /// (`blenkernel/intern/type_conversions.cc`, `float_to_bool`, `int_to_bool`).
 pub fn as_bool(x: f32) -> bool {
     x > 0.0
+}
+
+/// Blender's implicit conversion of a field to the type of an attribute: a vector is a float by the mean of its components,
+/// an integer by that mean truncated, a boolean by being not all zero; a float is a boolean by being positive.
+pub fn convert(f: &F, data_type: &str) -> R<F> {
+    let mean = |i: usize| (f.at(i, 0) + f.at(i, 1) + f.at(i, 2)) / 3.0;
+    let scalar = |g: &dyn Fn(usize) -> f32| F { dim: 1, n: f.n, d: (0..f.n).map(g).collect() };
+    Ok(match (data_type, f.dim) {
+        ("FLOAT", 1) | ("FLOAT_VECTOR", 3) => f.clone(),
+        ("FLOAT", _) => scalar(&mean),
+        ("INT", 1) => scalar(&|i| f.at(i, 0).trunc()),
+        ("INT", _) => scalar(&|i| mean(i).trunc()),
+        ("BOOLEAN", 1) => scalar(&|i| as_bool(f.at(i, 0)) as u8 as f32),
+        ("BOOLEAN", _) => scalar(&|i| (0..3).any(|k| f.at(i, k) != 0.0) as u8 as f32),
+        ("FLOAT_VECTOR", _) => f.as_vector().into_owned(),
+        (other, _) => return unsupported(format!("a field of {other}")),
+    })
 }
 
 /// The selection field `v` (all when absent) as `n` flags.
@@ -570,23 +786,47 @@ pub fn evaluate_at(eval: &Eval, v: &In, points: &[[f32; 3]]) -> R<F> {
     evaluate_on(eval, v, points, &[], "POINT")
 }
 
+/// The field `v` on `domain` of `mesh`, one value per element.
+pub fn evaluate_on_mesh(eval: &Eval, v: &In, mesh: &IndexedMesh, domain: &str) -> R<F> {
+    let points = super::mesh::domain_points(mesh, domain)?;
+    let f = Ctx::new(eval, &points, &mesh.attributes, domain).on_mesh(mesh).eval(v)?;
+    Ok(if f.n == 1 && !points.is_empty() {
+        F { n: points.len(), d: f.d.iter().cycle().take(f.dim * points.len()).copied().collect(), dim: f.dim }
+    } else {
+        f
+    })
+}
+
 /// The field `v` at `points`, the elements of `domain` of a geometry carrying `attrs`, one value per element.
 pub fn evaluate_on(eval: &Eval, v: &In, points: &[[f32; 3]], attrs: &[Attribute], domain: &str) -> R<F> {
     let f = Ctx::new(eval, points, attrs, domain).eval(v)?;
-    Ok(if f.n == 1 && !points.is_empty() { F { n: points.len(), d: f.d.iter().cycle().take(f.dim * points.len()).copied().collect(), dim: f.dim } } else { f })
+    Ok(if f.n == 1 && !points.is_empty() {
+        F { n: points.len(), d: f.d.iter().cycle().take(f.dim * points.len()).copied().collect(), dim: f.dim }
+    } else {
+        f
+    })
 }
 
 /// Blender's image texture with linear interpolation and the CLIP extension: the alpha at each `uv`.
 fn alpha_clipped(image: &super::Image, uv: &[[f32; 2]]) -> Vec<f32> {
     let (w, h) = (image.width, image.height);
-    let at = |i: i64, j: i64| if i < 0 || j < 0 || i >= w as i64 || j >= h as i64 { 0.0 } else { image.pixels[(j as usize * w + i as usize) * 4 + 3] };
+    let at = |i: i64, j: i64| {
+        if i < 0 || j < 0 || i >= w as i64 || j >= h as i64 {
+            0.0
+        } else {
+            image.pixels[(j as usize * w + i as usize) * 4 + 3]
+        }
+    };
     uv.iter()
         .map(|&[u, v]| {
             let (s, t) = (u * w as f32 - 0.5, v * h as f32 - 0.5);
             let (i, j) = (s.floor(), t.floor());
             let (fs, ft) = (s - i, t - j);
             let (i, j) = (i as i64, j as i64);
-            at(i, j) * (1.0 - fs) * (1.0 - ft) + at(i + 1, j) * fs * (1.0 - ft) + at(i, j + 1) * (1.0 - fs) * ft + at(i + 1, j + 1) * fs * ft
+            at(i, j) * (1.0 - fs) * (1.0 - ft)
+                + at(i + 1, j) * fs * (1.0 - ft)
+                + at(i, j + 1) * (1.0 - fs) * ft
+                + at(i + 1, j + 1) * fs * ft
         })
         .collect()
 }
@@ -612,7 +852,11 @@ fn zip(a: &F, b: &F, g: impl Fn(f32, f32) -> f32) -> F {
 
 fn zip3(a: &F, b: &F, c: &F, g: impl Fn(f32, f32, f32) -> f32) -> F {
     let (dim, n) = (a.dim.max(b.dim).max(c.dim), a.n.max(b.n).max(c.n));
-    let (a, b, c) = if dim == 3 { (a.as_vector(), b.as_vector(), c.as_vector()) } else { (Cow::Borrowed(a), Cow::Borrowed(b), Cow::Borrowed(c)) };
+    let (a, b, c) = if dim == 3 {
+        (a.as_vector(), b.as_vector(), c.as_vector())
+    } else {
+        (Cow::Borrowed(a), Cow::Borrowed(b), Cow::Borrowed(c))
+    };
     let mut d = Vec::with_capacity(n * dim);
     for i in 0..n {
         for k in 0..dim {
@@ -671,7 +915,15 @@ fn math(op: &str, x: &[F]) -> R<F> {
         "MAXIMUM" => two(f32::max),
         "LESS_THAN" => two(|a, b| (a < b) as i32 as f32),
         "GREATER_THAN" => two(|a, b| (a > b) as i32 as f32),
-        "SIGN" => one(|a| if a > 0.0 { 1.0 } else if a < 0.0 { -1.0 } else { 0.0 }),
+        "SIGN" => one(|a| {
+            if a > 0.0 {
+                1.0
+            } else if a < 0.0 {
+                -1.0
+            } else {
+                0.0
+            }
+        }),
         "COMPARE" => Ok(zip3(&x[0], &x[1], &x[2], |a, b, e| ((a - b).abs() <= e.max(1e-5)) as i32 as f32)),
         "SMOOTH_MIN" => Ok(zip3(&x[0], &x[1], &x[2], smooth_min)),
         "SMOOTH_MAX" => Ok(zip3(&x[0], &x[1], &x[2], |a, b, c| -smooth_min(-a, -b, c))),
@@ -703,7 +955,7 @@ fn math(op: &str, x: &[F]) -> R<F> {
         "COSH" => one(f32::cosh),
         "TANH" => one(f32::tanh),
         "RADIANS" => one(|a| a / 180.0 * std::f32::consts::PI),
-        "DEGREES" => one(|a| a / std::f32::consts::PI * 180.0),
+        "DEGREES" => one(|a| (a as f64 * (180.0 / std::f64::consts::PI)) as f32),
         other => unsupported(format!("ShaderNodeMath {other}")),
     }
 }
@@ -781,7 +1033,9 @@ fn vector_math(op: &str, x: &[F]) -> R<F> {
                 [0.0; 3]
             }
         })),
-        "CROSS_PRODUCT" => Ok(each_pair(&x[0], &x[1], |a, b| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]])),
+        "CROSS_PRODUCT" => Ok(each_pair(&x[0], &x[1], |a, b| {
+            [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+        })),
         "ABSOLUTE" => Ok(each_vec(&x[0], |v| v.map(f32::abs))),
         "FLOOR" => Ok(each_vec(&x[0], |v| v.map(f32::floor))),
         "CEIL" => Ok(each_vec(&x[0], |v| v.map(f32::ceil))),

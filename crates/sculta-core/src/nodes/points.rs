@@ -30,17 +30,21 @@ pub fn holds(kind: &str) -> bool {
     )
 }
 
-
 /// `geometry::create_uv_sphere_mesh`: vertices, edges and corners in Blender's order, in f32 (the first ring vertex sits one segment from +x).
 fn uv_sphere(segments: usize, rings: usize, radius: f32) -> IndexedMesh {
-    let (delta_theta, delta_phi) = ((std::f64::consts::PI / rings as f64) as f32, (2.0 * std::f64::consts::PI / segments as f64) as f32);
+    let (delta_theta, delta_phi) =
+        ((std::f64::consts::PI / rings as f64) as f32, (2.0 * std::f64::consts::PI / segments as f64) as f32);
     let mut positions = vec![[0.0, 0.0, radius as f64]];
     for ring in 1..rings {
         let theta = ring as f32 * delta_theta;
         let (sin_theta, z) = (theta.sin(), theta.cos());
         for segment in 1..=segments {
             let phi = segment as f32 * delta_phi;
-            positions.push([(sin_theta * phi.cos() * radius) as f64, (sin_theta * phi.sin() * radius) as f64, (z * radius) as f64]);
+            positions.push([
+                (sin_theta * phi.cos() * radius) as f64,
+                (sin_theta * phi.sin() * radius) as f64,
+                (z * radius) as f64,
+            ]);
         }
     }
     positions.push([0.0, 0.0, -radius as f64]);
@@ -76,8 +80,22 @@ fn uv_sphere(segments: usize, rings: usize, radius: f32) -> IndexedMesh {
         corner_edges.extend([fan + next(s), ring_edge + s, fan + s]);
     }
     let faces = face_sizes.len();
-    let sharp = Attribute { name: "sharp_face".into(), domain: "FACE".into(), data_type: "BOOLEAN".into(), width: 1, values: Values::Bool(vec![true; faces]) };
-    IndexedMesh { positions, edges, face_sizes, corner_verts, corner_edges, attributes: vec![sharp], ..Default::default() }
+    let sharp = Attribute {
+        name: "sharp_face".into(),
+        domain: "FACE".into(),
+        data_type: "BOOLEAN".into(),
+        width: 1,
+        values: Values::Bool(vec![true; faces]),
+    };
+    IndexedMesh {
+        positions,
+        edges,
+        face_sizes,
+        corner_verts,
+        corner_edges,
+        attributes: vec![sharp],
+        ..Default::default()
+    }
 }
 
 /// `blender::RandomNumberGenerator` (`BLI_rand.hh`): the 48-bit drand48 sequence.
@@ -126,7 +144,11 @@ fn dot(a: V, b: V) -> f32 {
 /// `normalize_v3`: scaled by the reciprocal of the length, zero for a vector too short to have a direction.
 fn normalized(a: V) -> V {
     let d = dot(a, a);
-    if d > 1.0e-35 { a.map(|x| x * (1.0 / d.sqrt())) } else { [0.0; 3] }
+    if d > 1.0e-35 {
+        a.map(|x| x * (1.0 / d.sqrt()))
+    } else {
+        [0.0; 3]
+    }
 }
 
 /// `mesh_calc_tessellation_for_face` of triangles and quads: corner triples per face, the quad split on its shorter diagonal as Blender flips it.
@@ -147,7 +169,11 @@ fn corner_tris(mesh: &IndexedMesh, p: &[V]) -> R<Vec<([usize; 3], usize)>> {
                     tris.push(([c(0), c(2), c(3)], face));
                 }
             }
-            _ => return unsupported("GeometryNodeDistributePointsOnFaces on a polygon of five or more corners (BLI_polyfill)"),
+            _ => {
+                return unsupported(
+                    "GeometryNodeDistributePointsOnFaces on a polygon of five or more corners (BLI_polyfill)",
+                )
+            }
         }
         start += n;
     }
@@ -157,20 +183,23 @@ fn corner_tris(mesh: &IndexedMesh, p: &[V]) -> R<Vec<([usize; 3], usize)>> {
 /// The normal of each face (`normal_poly_v3`, Newell's sum).
 fn face_normals(mesh: &IndexedMesh, p: &[V]) -> Vec<V> {
     let mut start = 0;
-    mesh.face_sizes.iter().map(|&n| {
-        let corners = &mesh.corner_verts[start..start + n];
-        start += n;
-        let mut sum = [0.0f32; 3];
-        let mut prev = p[corners[n - 1]];
-        for &v in corners {
-            let cur = p[v];
-            sum[0] += (prev[1] - cur[1]) * (prev[2] + cur[2]);
-            sum[1] += (prev[2] - cur[2]) * (prev[0] + cur[0]);
-            sum[2] += (prev[0] - cur[0]) * (prev[1] + cur[1]);
-            prev = cur;
-        }
-        normalized(sum)
-    }).collect()
+    mesh.face_sizes
+        .iter()
+        .map(|&n| {
+            let corners = &mesh.corner_verts[start..start + n];
+            start += n;
+            let mut sum = [0.0f32; 3];
+            let mut prev = p[corners[n - 1]];
+            for &v in corners {
+                let cur = p[v];
+                sum[0] += (prev[1] - cur[1]) * (prev[2] + cur[2]);
+                sum[1] += (prev[2] - cur[2]) * (prev[0] + cur[0]);
+                sum[2] += (prev[0] - cur[0]) * (prev[1] + cur[1]);
+                prev = cur;
+            }
+            normalized(sum)
+        })
+        .collect()
 }
 
 /// `angle_normalized_v3v3`.
@@ -202,7 +231,13 @@ fn vertex_normals(mesh: &IndexedMesh, p: &[V], faces: &[V]) -> Vec<V> {
 }
 
 fn attribute(name: &str, domain: &str, width: usize, data: Vec<f32>) -> Attribute {
-    Attribute { name: name.into(), domain: domain.into(), data_type: if width == 3 { "FLOAT_VECTOR" } else { "FLOAT" }.into(), width, values: Values::Float(data) }
+    Attribute {
+        name: name.into(),
+        domain: domain.into(),
+        data_type: if width == 3 { "FLOAT_VECTOR" } else { "FLOAT" }.into(),
+        width,
+        values: Values::Float(data),
+    }
 }
 
 fn mesh_out(m: Mesh) -> In {
@@ -211,7 +246,10 @@ fn mesh_out(m: Mesh) -> In {
 
 /// A field reading the named point attribute: what a node hands out for the attributes it wrote.
 pub fn named_attribute(name: &str) -> In {
-    In::Output(Node::new("GeometryNodeInputNamedAttribute", vec![("Name", In::Value(Const::Text(name.into())))], vec![]), "attribute".into())
+    In::Output(
+        Node::new("GeometryNodeInputNamedAttribute", vec![("Name", In::Value(Const::Text(name.into())))], vec![]),
+        "attribute".into(),
+    )
 }
 
 fn selected_everywhere(node: &Node) -> R<()> {
@@ -223,14 +261,18 @@ fn selected_everywhere(node: &Node) -> R<()> {
 
 pub fn run(eval: &Eval, node: &Rc<Node>) -> R<Outputs> {
     let number = |name: &str, default: f64| eval.number(node, name, default);
-    let mode = |socket: &str, attr: &str| node.input(socket, 0).and_then(super::as_text).or_else(|| node.attr_text(attr));
+    let mode =
+        |socket: &str, attr: &str| node.input(socket, 0).and_then(super::as_text).or_else(|| node.attr_text(attr));
     match node.kind.as_str() {
         "GeometryNodeMeshUVSphere" => {
             let (segments, rings) = (number("Segments", 32.0)? as usize, number("Rings", 16.0)? as usize);
             if segments < 3 || rings < 2 {
                 return unsupported("GeometryNodeMeshUVSphere with fewer than 3 segments or 2 rings");
             }
-            Ok(vec![("mesh".into(), mesh_out(Mesh::primitive(uv_sphere(segments, rings, number("Radius", 1.0)? as f32)))), ("uv_map".into(), In::Value(Const::None))])
+            Ok(vec![
+                ("mesh".into(), mesh_out(Mesh::primitive(uv_sphere(segments, rings, number("Radius", 1.0)? as f32)))),
+                ("uv_map".into(), In::Value(Const::None)),
+            ])
         }
         "GeometryNodeMeshToPoints" => {
             selected_everywhere(node)?;
@@ -239,7 +281,14 @@ pub fn run(eval: &Eval, node: &Rc<Node>) -> R<Outputs> {
             }
             let source = eval.mesh(node, "Mesh")?;
             let attributes = source.mesh.attributes.iter().filter(|a| a.domain == "POINT").cloned().collect();
-            Ok(vec![("points".into(), mesh_out(Mesh::new(IndexedMesh { positions: source.mesh.positions.clone(), attributes, ..Default::default() })))])
+            Ok(vec![(
+                "points".into(),
+                mesh_out(Mesh::new(IndexedMesh {
+                    positions: source.mesh.positions.clone(),
+                    attributes,
+                    ..Default::default()
+                })),
+            )])
         }
         "GeometryNodePointsToVertices" => {
             selected_everywhere(node)?;
@@ -253,10 +302,12 @@ pub fn run(eval: &Eval, node: &Rc<Node>) -> R<Outputs> {
             let at = super::mesh::domain_points(&mesh.mesh, "POINT")?;
             let mut captured = vec![];
             for (name, _, value) in node.inputs.iter().filter(|(n, _, _)| n != "Geometry") {
-                let f = field::evaluate_on(eval, value, &at, &mesh.mesh.attributes, "POINT")?;
+                let f = field::evaluate_on_mesh(eval, value, &mesh.mesh, "POINT")?;
                 let width = if f.dim == 3 { 3 } else { 1 };
                 let stored = format!("__captured_{name}_{}", mesh.mesh.attributes.len());
-                let data = (0..at.len()).flat_map(|i| (0..width).map(|k| f.component(k)[if f.n == 1 { 0 } else { i }]).collect::<Vec<_>>()).collect();
+                let data = (0..at.len())
+                    .flat_map(|i| (0..width).map(|k| f.component(k)[if f.n == 1 { 0 } else { i }]).collect::<Vec<_>>())
+                    .collect();
                 mesh.mesh.attributes.push(attribute(&stored, "POINT", width, data));
                 captured.push((name.to_string(), named_attribute(&stored)));
             }
@@ -267,31 +318,35 @@ pub fn run(eval: &Eval, node: &Rc<Node>) -> R<Outputs> {
         "GeometryNodeAttributeStatistic" => {
             selected_everywhere(node)?;
             let source = eval.mesh(node, "Geometry")?;
-            let at = super::mesh::domain_points(&source.mesh, "POINT")?;
-            let f = field::evaluate_on(eval, node.required("Attribute")?, &at, &source.mesh.attributes, "POINT")?;
-            if f.dim != 1 {
-                return unsupported("GeometryNodeAttributeStatistic of a vector attribute");
-            }
-            let mut v: Vec<f64> = f.component(0).iter().map(|x| *x as f64).collect();
-            let n = v.len() as f64;
-            let (sum, min, max) = (v.iter().sum::<f64>(), v.iter().copied().fold(f64::INFINITY, f64::min), v.iter().copied().fold(f64::NEG_INFINITY, f64::max));
-            let mean = if n > 0.0 { sum / n } else { 0.0 };
-            let variance = if n > 0.0 { v.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / n } else { 0.0 };
-            v.sort_by(|a, b| a.total_cmp(b));
-            let median = v.get(v.len() / 2).copied().unwrap_or(0.0);
-            let (min, max) = if n > 0.0 { (min, max) } else { (0.0, 0.0) };
-            let f = |x: f64| In::Value(Const::Float(x as f32 as f64));
-            Ok([("max", max), ("mean", mean), ("median", median), ("min", min), ("range", max - min), ("standard_deviation", variance.sqrt()), ("sum", sum), ("variance", variance)].into_iter().map(|(k, x)| (k.to_string(), f(x))).collect())
+            let domain = node.attr_text("domain").unwrap_or_else(|| "POINT".into()).to_uppercase();
+            let f = field::evaluate_on_mesh(eval, node.required("Attribute")?, &source.mesh, &domain)?;
+            let stats: Vec<[(&str, f64); 8]> =
+                (0..f.dim).map(|k| statistics(&f.component(k).iter().map(|x| *x as f64).collect::<Vec<_>>())).collect();
+            Ok((0..8)
+                .map(|i| {
+                    let name = stats[0][i].0.to_string();
+                    let value = if f.dim == 1 {
+                        Const::Float(stats[0][i].1 as f32 as f64)
+                    } else {
+                        Const::Vector(stats.iter().map(|s| s[i].1 as f32 as f64).collect())
+                    };
+                    (name, In::Value(value))
+                })
+                .collect())
         }
         "GeometryNodeCurveLength" => {
             let c = eval.curves(node, "Curve")?.evaluated();
-            let total: f32 = (0..c.count()).map(|i| curve_lengths(&c.pos[c.range(i)], c.cyclic[i]).last().copied().unwrap_or(0.0)).sum();
+            let total: f32 = (0..c.count())
+                .map(|i| curve_lengths(&c.pos[c.range(i)], c.cyclic[i]).last().copied().unwrap_or(0.0))
+                .sum();
             Ok(vec![("length".into(), In::Value(Const::Float(total as f64)))])
         }
         "GeometryNodeSetMaterial" => {
             selected_everywhere(node)?;
             let mut out = (*eval.mesh(node, "Geometry")?).clone();
-            let In::Value(Const::Material(id)) = node.required("Material")? else { return type_error("GeometryNodeSetMaterial: Material is not a material") };
+            let In::Value(Const::Material(id)) = node.required("Material")? else {
+                return type_error("GeometryNodeSetMaterial: Material is not a material");
+            };
             out.materials = vec![*id];
             out.mesh.attributes.retain(|a| a.name != "material_index");
             Ok(vec![("geometry".into(), mesh_out(out))])
@@ -306,22 +361,62 @@ pub fn run(eval: &Eval, node: &Rc<Node>) -> R<Outputs> {
             let mut mesh = (*eval.mesh(node, name)?).clone();
             let faces = mesh.mesh.face_sizes.len();
             mesh.mesh.attributes.retain(|a| a.name != "sharp_face");
-            mesh.mesh.attributes.push(Attribute { name: "sharp_face".into(), domain: "FACE".into(), data_type: "BOOLEAN".into(), width: 1, values: Values::Bool(vec![!smooth; faces]) });
+            mesh.mesh.attributes.push(Attribute {
+                name: "sharp_face".into(),
+                domain: "FACE".into(),
+                data_type: "BOOLEAN".into(),
+                width: 1,
+                values: Values::Bool(vec![!smooth; faces]),
+            });
             Ok(vec![("geometry".into(), mesh_out(mesh))])
         }
         "GeometryNodeDistributePointsOnFaces" => distribute(eval, node),
         // these edit only the instance component: a realized mesh has none and passes through
-        "GeometryNodeRotateInstances" | "GeometryNodeScaleInstances" | "GeometryNodeTranslateInstances" => match eval.geometry(node, "Instances")? {
-            g @ Geometry::Mesh(_) => Ok(vec![("instances".into(), In::Value(Const::Geometry(g)))]),
-            _ => unsupported(format!("{} of instances", node.kind)),
-        },
+        "GeometryNodeRotateInstances" | "GeometryNodeScaleInstances" | "GeometryNodeTranslateInstances" => {
+            match eval.geometry(node, "Instances")? {
+                g @ Geometry::Mesh(_) => Ok(vec![("instances".into(), In::Value(Const::Geometry(g)))]),
+                _ => unsupported(format!("{} of instances", node.kind)),
+            }
+        }
         _ => super::mesh::run(eval, node),
     }
 }
 
+/// Blender's `Attribute Statistic` of one component: the middle of an even number of sorted values is the mean of the two between.
+fn statistics(values: &[f64]) -> [(&'static str, f64); 8] {
+    let n = values.len() as f64;
+    let (sum, min, max) = (
+        values.iter().sum::<f64>(),
+        values.iter().copied().fold(f64::INFINITY, f64::min),
+        values.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+    );
+    let mean = if n > 0.0 { sum / n } else { 0.0 };
+    let variance = if n > 0.0 { values.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / n } else { 0.0 };
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let middle = sorted.len() / 2;
+    let median = match sorted.len() {
+        0 => 0.0,
+        len if len % 2 == 1 => sorted[middle],
+        _ => (sorted[middle - 1] + sorted[middle]) / 2.0,
+    };
+    let (min, max) = if n > 0.0 { (min, max) } else { (0.0, 0.0) };
+    [
+        ("max", max),
+        ("mean", mean),
+        ("median", median),
+        ("min", min),
+        ("range", max - min),
+        ("standard_deviation", variance.sqrt()),
+        ("sum", sum),
+        ("variance", variance),
+    ]
+}
+
 fn distribute(eval: &Eval, node: &Node) -> R<Outputs> {
     selected_everywhere(node)?;
-    let method = node.input("Distribute Method", 0).and_then(super::as_text).or_else(|| node.attr_text("distribute_method"));
+    let method =
+        node.input("Distribute Method", 0).and_then(super::as_text).or_else(|| node.attr_text("distribute_method"));
     if method.is_some_and(|m| m.to_uppercase() != "RANDOM") {
         return unsupported("GeometryNodeDistributePointsOnFaces with Poisson disk");
     }
@@ -369,13 +464,29 @@ fn distribute(eval: &Eval, node: &Node) -> R<Outputs> {
     let mesh = IndexedMesh {
         positions: points,
         attributes: vec![
-            Attribute { name: "radius".into(), domain: "POINT".into(), data_type: "FLOAT".into(), width: 1, values: Values::Float(radius) },
-            Attribute { name: "id".into(), domain: "POINT".into(), data_type: "INT".into(), width: 1, values: Values::Int(ids) },
+            Attribute {
+                name: "radius".into(),
+                domain: "POINT".into(),
+                data_type: "FLOAT".into(),
+                width: 1,
+                values: Values::Float(radius),
+            },
+            Attribute {
+                name: "id".into(),
+                domain: "POINT".into(),
+                data_type: "INT".into(),
+                width: 1,
+                values: Values::Int(ids),
+            },
             attribute("normal", "POINT", 3, normals),
         ],
         ..Default::default()
     };
-    Ok(vec![("points".into(), mesh_out(Mesh::new(mesh))), ("normal".into(), named_attribute("normal")), ("rotation".into(), In::Value(Const::None))])
+    Ok(vec![
+        ("points".into(), mesh_out(Mesh::new(mesh))),
+        ("normal".into(), named_attribute("normal")),
+        ("rotation".into(), In::Value(Const::None)),
+    ])
 }
 
 /// The cumulative length at each point of an evaluated spline (a cyclic one ends back at its first point).
@@ -399,14 +510,24 @@ pub struct Sampled {
 /// `Sample Curve` (`node_geo_curve_sample.cc`): position, tangent and normal at each sample of one curve, or of all curves laid end to end
 /// (`all_curves`); `by_factor` reads the samples as fractions of the length. A curve index out of range samples zeros, a sample past the
 /// end clamps to it, and tangent and normal are interpolated between the evaluated points and renormalized.
-pub fn sample_curve(curves: &Curves, samples: &[f32], indices: &[i32], by_factor: bool, all_curves: bool) -> R<Vec<Sampled>> {
+pub fn sample_curve(
+    curves: &Curves,
+    samples: &[f32],
+    indices: &[i32],
+    by_factor: bool,
+    all_curves: bool,
+) -> R<Vec<Sampled>> {
     let ev: gn_curves::Evaluated = curves.evaluated();
     let mix = |a: V, b: V, t: f32| [0, 1, 2].map(|k| a[k] * (1.0 - t) + b[k] * t);
     let frames: Vec<(Vec<V>, Vec<V>, Vec<V>, Vec<f32>)> = (0..ev.count())
         .map(|c| {
             let points = ev.pos[ev.range(c)].to_vec();
             let tangents = gn_curves::poly_tangents(&points, ev.cyclic[c]);
-            let normals = if ev.z_up { gn_curves::poly_normals_z_up(&tangents) } else { gn_curves::poly_normals_minimum(&tangents, ev.cyclic[c]) };
+            let normals = if ev.z_up {
+                gn_curves::poly_normals_z_up(&tangents)
+            } else {
+                gn_curves::poly_normals_minimum(&tangents, ev.cyclic[c])
+            };
             let lengths = gn_curves::accumulated_lengths(&points, ev.cyclic[c]);
             (points, tangents, normals, lengths)
         })
@@ -417,7 +538,10 @@ pub fn sample_curve(curves: &Curves, samples: &[f32], indices: &[i32], by_factor
     let on_curve = |c: usize, sample: f32, by_factor: bool| -> Sampled {
         let (points, tangents, normals, lengths) = &frames[c];
         if points.len() == 1 {
-            return Sampled { frame: [points[0], tangents[0], normals[0]], between: Some((ev.offsets[c], ev.offsets[c], 0.0)) };
+            return Sampled {
+                frame: [points[0], tangents[0], normals[0]],
+                between: Some((ev.offsets[c], ev.offsets[c], 0.0)),
+            };
         }
         if lengths.is_empty() {
             return Sampled { frame: [[0.0; 3]; 3], between: None };
@@ -426,7 +550,11 @@ pub fn sample_curve(curves: &Curves, samples: &[f32], indices: &[i32], by_factor
         let at = if by_factor { sample * total } else { sample };
         let (segment, t) = gn_curves::sample_at_length(lengths, at.clamp(0.0, total), &mut hints[c].borrow_mut());
         let next = if segment == points.len() - 1 { 0 } else { segment + 1 };
-        let frame = [mix(points[segment], points[next], t), gn_curves::normalize(mix(tangents[segment], tangents[next], t)), gn_curves::normalize(mix(normals[segment], normals[next], t))];
+        let frame = [
+            mix(points[segment], points[next], t),
+            gn_curves::normalize(mix(tangents[segment], tangents[next], t)),
+            gn_curves::normalize(mix(normals[segment], normals[next], t)),
+        ];
         Sampled { frame, between: Some((ev.offsets[c] + segment, ev.offsets[c] + next, t)) }
     };
     if frames.is_empty() {
@@ -448,11 +576,15 @@ pub fn sample_curve(curves: &Curves, samples: &[f32], indices: &[i32], by_factor
             } else if all_curves {
                 let total = curve_totals[curve_totals.len() - 1];
                 let at = if by_factor { sample * total } else { sample };
-                let (curve, t) = gn_curves::sample_at_length(&curve_totals, at.clamp(0.0, total), &mut end_to_end.borrow_mut());
+                let (curve, t) =
+                    gn_curves::sample_at_length(&curve_totals, at.clamp(0.0, total), &mut end_to_end.borrow_mut());
                 let start = if curve == 0 { 0.0 } else { curve_totals[curve - 1] };
                 on_curve(curve, t * (curve_totals[curve] - start), false)
             } else {
-                match usize::try_from(indices[if indices.len() == 1 { 0 } else { i }]).ok().filter(|c| *c < frames.len()) {
+                match usize::try_from(indices[if indices.len() == 1 { 0 } else { i }])
+                    .ok()
+                    .filter(|c| *c < frames.len())
+                {
                     Some(c) => on_curve(c, sample, by_factor),
                     None => Sampled { frame: [[0.0; 3]; 3], between: None },
                 }
@@ -471,7 +603,11 @@ pub fn curve_context(curves: &Curves) -> Vec<Attribute> {
         let along = curve_lengths(points, curves.cyclic[s]);
         let total = *along.last().expect("a length per point");
         let tangents = gn_curves::poly_tangents(points, curves.cyclic[s]);
-        let normals = if curves.z_up { gn_curves::poly_normals_z_up(&tangents) } else { gn_curves::poly_normals_minimum(&tangents, curves.cyclic[s]) };
+        let normals = if curves.z_up {
+            gn_curves::poly_normals_z_up(&tangents)
+        } else {
+            gn_curves::poly_normals_minimum(&tangents, curves.cyclic[s])
+        };
         for i in 0..points.len() {
             factor.push(if total > 0.0 { along[i] / total } else { 0.0 });
             length.push(along[i]);
@@ -479,7 +615,12 @@ pub fn curve_context(curves: &Curves) -> Vec<Attribute> {
             normal.extend(normals[i]);
         }
     }
-    let mut context = vec![attribute("__spline_factor", "POINT", 1, factor), attribute("__spline_length", "POINT", 1, length), attribute("__spline_index", "POINT", 1, index), attribute("__normal", "POINT", 3, normal)];
+    let mut context = vec![
+        attribute("__spline_factor", "POINT", 1, factor),
+        attribute("__spline_length", "POINT", 1, length),
+        attribute("__spline_index", "POINT", 1, index),
+        attribute("__normal", "POINT", 3, normal),
+    ];
     if !curves.radius.is_empty() {
         context.push(attribute("radius", "POINT", 1, curves.radius.clone()));
     }
@@ -494,11 +635,17 @@ pub fn set_curve_position(eval: &Eval, node: &Node, source: &Curves) -> R<Curves
     }
     let attrs = curve_context(&curves);
     let chosen: Vec<bool> = match node.input("Selection", 0) {
-        Some(s) => field::evaluate_on(eval, s, &curves.pos, &attrs, "POINT")?.component(0).iter().map(|x| field::as_bool(*x)).collect(),
+        Some(s) => field::evaluate_on(eval, s, &curves.pos, &attrs, "POINT")?
+            .component(0)
+            .iter()
+            .map(|x| field::as_bool(*x))
+            .collect(),
         None => vec![true; curves.pos.len()],
     };
-    let position = node.input("Position", 0).map(|v| field::evaluate_on(eval, v, &curves.pos, &attrs, "POINT")).transpose()?;
-    let offset = node.input("Offset", 0).map(|v| field::evaluate_on(eval, v, &curves.pos, &attrs, "POINT")).transpose()?;
+    let position =
+        node.input("Position", 0).map(|v| field::evaluate_on(eval, v, &curves.pos, &attrs, "POINT")).transpose()?;
+    let offset =
+        node.input("Offset", 0).map(|v| field::evaluate_on(eval, v, &curves.pos, &attrs, "POINT")).transpose()?;
     let before = curves.pos.clone();
     for (i, p) in curves.pos.iter_mut().enumerate() {
         if !chosen[i.min(chosen.len() - 1)] {
@@ -547,7 +694,11 @@ fn matrix_euler(m: M3) -> V {
     if cy > 0.0000375 {
         let a = [m[1][2].atan2(m[2][2]), (-m[0][2]).atan2(cy), m[0][1].atan2(m[0][0])];
         let b = [(-m[1][2]).atan2(-m[2][2]), (-m[0][2]).atan2(-cy), (-m[0][1]).atan2(-m[0][0])];
-        if a[0].abs() + a[1].abs() + a[2].abs() > b[0].abs() + b[1].abs() + b[2].abs() { b } else { a }
+        if a[0].abs() + a[1].abs() + a[2].abs() > b[0].abs() + b[1].abs() + b[2].abs() {
+            b
+        } else {
+            a
+        }
     } else {
         [(-m[2][1]).atan2(m[1][1]), (-m[0][2]).atan2(cy), 0.0]
     }
@@ -586,8 +737,19 @@ fn axis_angle_matrix(axis: V, angle: f32) -> M3 {
     let (s, c) = (angle.sin(), angle.cos());
     let ico = 1.0 - c;
     let nsi = axis.map(|x| x * s);
-    let (n00, n01, n11, n02, n12, n22) = (axis[0] * axis[0] * ico, axis[0] * axis[1] * ico, axis[1] * axis[1] * ico, axis[0] * axis[2] * ico, axis[1] * axis[2] * ico, axis[2] * axis[2] * ico);
-    [[n00 + c, n01 + nsi[2], n02 - nsi[1]], [n01 - nsi[2], n11 + c, n12 + nsi[0]], [n02 + nsi[1], n12 - nsi[0], n22 + c]]
+    let (n00, n01, n11, n02, n12, n22) = (
+        axis[0] * axis[0] * ico,
+        axis[0] * axis[1] * ico,
+        axis[1] * axis[1] * ico,
+        axis[0] * axis[2] * ico,
+        axis[1] * axis[2] * ico,
+        axis[2] * axis[2] * ico,
+    );
+    [
+        [n00 + c, n01 + nsi[2], n02 - nsi[1]],
+        [n01 - nsi[2], n11 + c, n12 + nsi[0]],
+        [n02 + nsi[1], n12 - nsi[0], n22 + c],
+    ]
 }
 
 /// `angle_signed_on_axis_v3v3_v3`.
@@ -598,7 +760,11 @@ fn angle_signed_on_axis(v1: V, v2: V, axis: V) -> f32 {
     };
     let (p1, p2) = (project(v1), project(v2));
     let angle = angle_between_unit(normalized(p1), normalized(p2));
-    if dot(cross(p2, p1), axis) < 0.0 { (std::f64::consts::PI * 2.0) as f32 - angle } else { angle }
+    if dot(cross(p2, p1), axis) < 0.0 {
+        (std::f64::consts::PI * 2.0) as f32 - angle
+    } else {
+        angle
+    }
 }
 
 /// `Align Euler to Vector` (`node_fn_align_euler_to_vector.cc`): the rotation turned by `factor` of the shortest turn that takes its `axis`

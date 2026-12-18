@@ -16,7 +16,13 @@ pub type Mat = [[f32; 4]; 4];
 pub fn holds(kind: &str) -> bool {
     matches!(
         kind,
-        "GeometryNodeSubdivideMesh" | "GeometryNodeMeshLine" | "GeometryNodeMeshGrid" | "GeometryNodeInstanceOnPoints" | "GeometryNodeDeleteGeometry" | "GeometryNodeMergeByDistance" | "GeometryNodeStoreNamedAttribute"
+        "GeometryNodeSubdivideMesh"
+            | "GeometryNodeMeshLine"
+            | "GeometryNodeMeshGrid"
+            | "GeometryNodeInstanceOnPoints"
+            | "GeometryNodeDeleteGeometry"
+            | "GeometryNodeMergeByDistance"
+            | "GeometryNodeStoreNamedAttribute"
     )
 }
 
@@ -139,7 +145,16 @@ pub fn joined(parts: &[Rc<Mesh>]) -> R<Mesh> {
     }
     let mut mesh = IndexedMesh::joined_all(&meshes.iter().collect::<Vec<_>>()).map_err(Error::Value)?;
     if material.iter().any(|&m| m != 0) {
-        mesh.attributes.insert(0, Attribute { name: "material_index".into(), domain: "FACE".into(), data_type: "INT".into(), width: 1, values: Values::Int(material) });
+        mesh.attributes.insert(
+            0,
+            Attribute {
+                name: "material_index".into(),
+                domain: "FACE".into(),
+                data_type: "INT".into(),
+                width: 1,
+                values: Values::Int(material),
+            },
+        );
     }
     for p in &mut mesh.positions {
         *p = p.map(|x| x as f32 as f64);
@@ -213,7 +228,8 @@ pub fn subdivide_once(m: &IndexedMesh) -> Result<IndexedMesh, String> {
     for (f, n) in m.face_sizes.iter().enumerate() {
         for c in 0..*n {
             let (here, prev) = (starts[f] + c, starts[f] + (c + n - 1) % n);
-            let (vert, edge, prev_vert, prev_edge) = (m.corner_verts[here], m.corner_edges[here], m.corner_verts[prev], m.corner_edges[prev]);
+            let (vert, edge, prev_vert, prev_edge) =
+                (m.corner_verts[here], m.corner_edges[here], m.corner_verts[prev], m.corner_edges[prev]);
             let flip = m.edges[edge][1] == vert;
             let e0 = 2 * edge + flip as usize;
             let e3 = 2 * prev_edge + (prev_vert == m.edges[prev_edge][0]) as usize;
@@ -290,8 +306,22 @@ fn grid(vx: usize, vy: usize, size: [f32; 2]) -> IndexedMesh {
         }
     }
     let faces = ex * ey;
-    let attributes = vec![Attribute { name: "sharp_face".into(), domain: "FACE".into(), data_type: "BOOLEAN".into(), width: 1, values: Values::Bool(vec![true; faces]) }];
-    IndexedMesh { positions, edges, face_sizes: vec![4; faces], corner_verts, corner_edges, attributes, ..Default::default() }
+    let attributes = vec![Attribute {
+        name: "sharp_face".into(),
+        domain: "FACE".into(),
+        data_type: "BOOLEAN".into(),
+        width: 1,
+        values: Values::Bool(vec![true; faces]),
+    }];
+    IndexedMesh {
+        positions,
+        edges,
+        face_sizes: vec![4; faces],
+        corner_verts,
+        corner_edges,
+        attributes,
+        ..Default::default()
+    }
 }
 
 const GRID_UV: &str = "__grid_uv_map";
@@ -299,9 +329,19 @@ const GRID_UV: &str = "__grid_uv_map";
 /// Mesh Grid's `UV Map` (`calculate_uvs`): each corner its vertex's position over the size, kept on the vertices as a field on the points reads it.
 fn grid_uv(mesh: &IndexedMesh, size: [f32; 2]) -> Attribute {
     let scale = size.map(|s| if s == 0.0 { 0.0 } else { 1.0 / s });
-    let corners: Vec<[f32; 2]> = mesh.corner_verts.iter().map(|&v| [0, 1].map(|k| (mesh.positions[v][k] as f32 + size[k] * 0.5) * scale[k])).collect();
+    let corners: Vec<[f32; 2]> = mesh
+        .corner_verts
+        .iter()
+        .map(|&v| [0, 1].map(|k| (mesh.positions[v][k] as f32 + size[k] * 0.5) * scale[k]))
+        .collect();
     let uv = corner_to_point(&mesh.corner_verts, mesh.positions.len(), &corners);
-    Attribute { name: GRID_UV.into(), domain: "POINT".into(), data_type: "FLOAT_VECTOR".into(), width: 3, values: Values::Float(uv.iter().flat_map(|[u, v]| [*u, *v, 0.0]).collect()) }
+    Attribute {
+        name: GRID_UV.into(),
+        domain: "POINT".into(),
+        data_type: "FLOAT_VECTOR".into(),
+        width: 3,
+        values: Values::Float(uv.iter().flat_map(|[u, v]| [*u, *v, 0.0]).collect()),
+    }
 }
 
 /// Blender's corner-to-point adaptation (`DefaultMixer`): each vertex the sum of its corners' values in corner order times the reciprocal of their count; a vertex of no face reads zero.
@@ -367,7 +407,11 @@ fn instance_on_points(eval: &Eval, node: &Node) -> R<Outputs> {
         if !field::as_bool(at(&selection, i, 0, 1.0)) {
             continue;
         }
-        let m = loc_rot_scale(pos[i], [0, 1, 2].map(|k| at(&rotation, i, k, 0.0)), [0, 1, 2].map(|k| at(&scale, i, k, 1.0)));
+        let m = loc_rot_scale(
+            pos[i],
+            [0, 1, 2].map(|k| at(&rotation, i, k, 0.0)),
+            [0, 1, 2].map(|k| at(&scale, i, k, 1.0)),
+        );
         let picked = field::as_bool(at(&pick, i, 0, 0.0));
         match (&source, picked) {
             (Some(src), true) => {
@@ -396,7 +440,10 @@ fn instance_on_points(eval: &Eval, node: &Node) -> R<Outputs> {
             (None, true) => return unsupported("Instance on Points: picking from a single geometry"),
         }
     }
-    Ok(vec![("instances".into(), In::Value(Const::Geometry(Geometry::Instances(Rc::new(Instances { refs, handles, matrices })))))])
+    Ok(vec![(
+        "instances".into(),
+        In::Value(Const::Geometry(Geometry::Instances(Rc::new(Instances { refs, handles, matrices })))),
+    )])
 }
 
 /// `Realize Instances` of every depth: each instance's geometry carried by its matrix, joined in order.
@@ -435,14 +482,22 @@ pub fn realize_geometry(g: &Geometry) -> R<Geometry> {
     let mut parts = vec![];
     realize(i, &IDENTITY_MAT, &mut parts)?;
     let refs: Vec<&IndexedMesh> = parts.iter().collect();
-    IndexedMesh::joined_all(&refs).map(|m| Geometry::Mesh(Rc::new(Mesh::new(m)))).map_err(|m| Error::Unsupported(format!("geometry nodes: {m}")))
+    IndexedMesh::joined_all(&refs)
+        .map(|m| Geometry::Mesh(Rc::new(Mesh::new(m))))
+        .map_err(|m| Error::Unsupported(format!("geometry nodes: {m}")))
 }
 
 // ---- Delete Geometry ----------------------------------------------------------------------------
 
 fn rank(keep: &[bool]) -> Vec<usize> {
     let mut next = 0;
-    keep.iter().map(|k| { let r = next; next += *k as usize; r }).collect()
+    keep.iter()
+        .map(|k| {
+            let r = next;
+            next += *k as usize;
+            r
+        })
+        .collect()
 }
 
 fn indices(keep: &[bool]) -> Vec<usize> {
@@ -543,7 +598,13 @@ pub fn delete(m: &IndexedMesh, delete: &[bool], domain: &str, mode: &str) -> Res
         })
         .collect();
     // The selection layers are attributes in Blender, kept like the rest
-    let select = [(&m.select[0], &vi), (&m.select[1], &ei), (&m.select[2], &fi)].map(|(s, rows)| if s.is_empty() { vec![] } else { rows.iter().map(|r| s[*r]).collect() });
+    let select = [(&m.select[0], &vi), (&m.select[1], &ei), (&m.select[2], &fi)].map(|(s, rows)| {
+        if s.is_empty() {
+            vec![]
+        } else {
+            rows.iter().map(|r| s[*r]).collect()
+        }
+    });
     Ok(Some(IndexedMesh { positions, edges, face_sizes, corner_verts, corner_edges, select, attributes }))
 }
 
@@ -558,14 +619,83 @@ pub fn domain_points(m: &IndexedMesh, domain: &str) -> R<Vec<V>> {
         "EDGE" => Ok(m.edges.iter().map(|[a, b]| [0, 1, 2].map(|k| (p[*a][k] + p[*b][k]) * 0.5)).collect()),
         "FACE" => {
             let mut at = 0;
-            Ok(m.face_sizes.iter().map(|n| {
-                let sum = m.corner_verts[at..at + n].iter().fold([0.0f32; 3], |s, v| [s[0] + p[*v][0], s[1] + p[*v][1], s[2] + p[*v][2]]);
-                at += n;
-                sum.map(|x| x / *n as f32)
-            }).collect())
+            Ok(m.face_sizes
+                .iter()
+                .map(|n| {
+                    let sum = m.corner_verts[at..at + n]
+                        .iter()
+                        .fold([0.0f32; 3], |s, v| [s[0] + p[*v][0], s[1] + p[*v][1], s[2] + p[*v][2]]);
+                    at += n;
+                    sum.map(|x| x / *n as f32)
+                })
+                .collect())
         }
         other => unsupported(format!("a field on the {other} domain")),
     }
+}
+
+/// The corner angle weighted vertex normals, or the face normals, of `m` in Blender's order (`face_normal_calc`, `normals_calc_verts`).
+pub fn normals(m: &IndexedMesh, domain: &str) -> R<field::F> {
+    let p: Vec<V> = m.positions.iter().map(|p| to_f32(*p)).collect();
+    let unit = |v: V| {
+        let l = length(v);
+        if l > 1e-35 {
+            [v[0] / l, v[1] / l, v[2] / l]
+        } else {
+            [0.0; 3]
+        }
+    };
+    let cross = |a: V, b: V| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let mut faces: Vec<&[usize]> = vec![];
+    let mut at = 0;
+    for n in &m.face_sizes {
+        faces.push(&m.corner_verts[at..at + n]);
+        at += n;
+    }
+    let face_normals: Vec<V> = faces
+        .iter()
+        .map(|f| match f.len() {
+            3 => unit(cross(sub(p[f[0]], p[f[1]]), sub(p[f[1]], p[f[2]]))),
+            4 => unit(cross(sub(p[f[0]], p[f[2]]), sub(p[f[1]], p[f[3]]))),
+            _ => {
+                let mut n = [0.0f32; 3];
+                let mut previous = p[f[f.len() - 1]];
+                for v in f.iter() {
+                    let q = p[*v];
+                    n[0] += (previous[1] - q[1]) * (previous[2] + q[2]);
+                    n[1] += (previous[2] - q[2]) * (previous[0] + q[0]);
+                    n[2] += (previous[0] - q[0]) * (previous[1] + q[1]);
+                    previous = q;
+                }
+                unit(n)
+            }
+        })
+        .collect();
+    let (d, n) = match domain {
+        "FACE" => (face_normals.concat(), face_normals.len()),
+        "POINT" => {
+            let mut sum = vec![[0.0f32; 3]; p.len()];
+            for (f, normal) in faces.iter().zip(&face_normals) {
+                for (c, v) in f.iter().enumerate() {
+                    let (before, after) = (p[f[(c + f.len() - 1) % f.len()]], p[f[(c + 1) % f.len()]]);
+                    let (a, b) = (unit(sub(before, p[*v])), unit(sub(after, p[*v])));
+                    let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+                    let angle = if dot < 0.0 {
+                        std::f32::consts::PI
+                            - 2.0 * (length([a[0] + b[0], a[1] + b[1], a[2] + b[2]]) / 2.0).clamp(-1.0, 1.0).asin()
+                    } else {
+                        2.0 * (length(sub(a, b)) / 2.0).clamp(-1.0, 1.0).asin()
+                    };
+                    (0..3).for_each(|k| sum[*v][k] += normal[k] * angle);
+                }
+            }
+            let out: Vec<V> =
+                sum.iter().zip(&p).map(|(s, q)| if length(*s) > 1e-35 { unit(*s) } else { unit(*q) }).collect();
+            (out.concat(), out.len())
+        }
+        other => return unsupported(format!("GeometryNodeInputNormal on the {other} domain")),
+    };
+    Ok(field::F { dim: 3, n, d })
 }
 
 pub fn domain_size(m: &IndexedMesh, domain: &str) -> usize {
@@ -579,11 +709,14 @@ pub fn domain_size(m: &IndexedMesh, domain: &str) -> usize {
 
 fn store(eval: &Eval, node: &Node) -> R<Outputs> {
     let mut mesh = (*eval.mesh(node, "Geometry")?).clone();
-    let name = node.input("Name", 0).and_then(super::as_text).ok_or_else(|| Error::Type("a stored attribute is named by text".into()))?;
+    let name = node
+        .input("Name", 0)
+        .and_then(super::as_text)
+        .ok_or_else(|| Error::Type("a stored attribute is named by text".into()))?;
     let domain = node.attr_text("domain").unwrap_or_else(|| "POINT".into()).to_uppercase();
     let at = domain_points(&mesh.mesh, &domain)?;
     let value = node.required("Value")?;
-    let f = field::evaluate_on(eval, value, &at, &mesh.mesh.attributes, &domain)?;
+    let f = field::evaluate_on_mesh(eval, value, &mesh.mesh, &domain)?;
     let data_type = match node.attr_text("data_type") {
         Some(t) => t.to_uppercase(),
         // procfunc resolves the type from the Value input: a constant by its Python type, a field by its width (an integer or boolean field reads as FLOAT)
@@ -599,10 +732,17 @@ fn store(eval: &Eval, node: &Node) -> R<Outputs> {
         "FLOAT_VECTOR" => 3,
         other => return unsupported(format!("StoreNamedAttribute of {other}")),
     };
+    let f = field::convert(&f, &data_type)?;
     let n = at.len();
     let selection: Vec<bool> = match node.input("Selection", 0) {
         None => vec![true; n],
-        Some(v) => field::evaluate_on(eval, v, &at, &mesh.mesh.attributes, &domain)?.component(0).iter().cycle().take(n).map(|x| field::as_bool(*x)).collect(),
+        Some(v) => field::evaluate_on_mesh(eval, v, &mesh.mesh, &domain)?
+            .component(0)
+            .iter()
+            .cycle()
+            .take(n)
+            .map(|x| field::as_bool(*x))
+            .collect(),
     };
     let old = mesh.mesh.attributes.iter().position(|a| a.name == name);
     let before = |i: usize, k: usize| -> f32 {
@@ -615,10 +755,16 @@ fn store(eval: &Eval, node: &Node) -> R<Outputs> {
             _ => 0.0,
         }
     };
-    let value_at = |i: usize, k: usize| if selection[i] { f.component(k)[if f.component(k).len() == 1 { 0 } else { i }] } else { before(i, k) };
+    let value_at = |i: usize, k: usize| {
+        if selection[i] {
+            f.component(k)[if f.component(k).len() == 1 { 0 } else { i }]
+        } else {
+            before(i, k)
+        }
+    };
     let flat: Vec<f32> = (0..n).flat_map(|i| (0..width).map(move |k| (i, k))).map(|(i, k)| value_at(i, k)).collect();
     let values = match data_type.as_str() {
-        "INT" => Values::Int(flat.iter().map(|x| x.round() as i32).collect()),
+        "INT" => Values::Int(flat.iter().map(|x| *x as i32).collect()),
         "BOOLEAN" => Values::Bool(flat.iter().map(|x| field::as_bool(*x)).collect()),
         _ => Values::Float(flat),
     };
@@ -664,8 +810,15 @@ pub fn nearest(target: &IndexedMesh, element: &str, at: &[V]) -> R<Vec<(V, f32)>
                         let (l1, l2) = (positions[*a], positions[*b]);
                         let u = sub(l2, l1);
                         let h = sub(*q, l1);
-                        let lambda = (u[0] * h[0] + u[1] * h[1] + u[2] * h[2]) / (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
-                        if lambda <= 0.0 { l1 } else if lambda >= 1.0 { l2 } else { [0, 1, 2].map(|k| l1[k] + u[k] * lambda) }
+                        let lambda =
+                            (u[0] * h[0] + u[1] * h[1] + u[2] * h[2]) / (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+                        if lambda <= 0.0 {
+                            l1
+                        } else if lambda >= 1.0 {
+                            l2
+                        } else {
+                            [0, 1, 2].map(|k| l1[k] + u[k] * lambda)
+                        }
                     }),
                     *q,
                 )
@@ -673,7 +826,13 @@ pub fn nearest(target: &IndexedMesh, element: &str, at: &[V]) -> R<Vec<(V, f32)>
             .collect::<Option<_>>(),
         "FACES" => {
             let q: Vec<[f64; 3]> = at.iter().map(|p| p.map(|x| x as f64)).collect();
-            let hit = crate::indexed::sample::nearest_surface(&target.positions, &target.face_sizes, &target.corner_verts, &q).map_err(Error::Unsupported)?;
+            let hit = crate::indexed::sample::nearest_surface(
+                &target.positions,
+                &target.face_sizes,
+                &target.corner_verts,
+                &q,
+            )
+            .map_err(Error::Unsupported)?;
             Some(hit.positions.iter().map(|p| to_f32(*p)).collect())
         }
         other => return unsupported(format!("Proximity target {other}")),
@@ -685,7 +844,8 @@ pub fn nearest(target: &IndexedMesh, element: &str, at: &[V]) -> R<Vec<(V, f32)>
 /// `Sample Nearest Surface` of a vertex field `values` (`width` floats a vertex).
 pub fn sample_surface(target: &IndexedMesh, values: &[f32], width: usize, at: &[V]) -> R<Vec<f32>> {
     let q: Vec<[f64; 3]> = at.iter().map(|p| p.map(|x| x as f64)).collect();
-    let hit = crate::indexed::sample::nearest_surface(&target.positions, &target.face_sizes, &target.corner_verts, &q).map_err(Error::Unsupported)?;
+    let hit = crate::indexed::sample::nearest_surface(&target.positions, &target.face_sizes, &target.corner_verts, &q)
+        .map_err(Error::Unsupported)?;
     let mut out = Vec::with_capacity(at.len() * width);
     for (w, c) in hit.weights.iter().zip(&hit.corners) {
         for k in 0..width {
@@ -754,7 +914,10 @@ pub fn run(eval: &Eval, node: &Rc<Node>) -> R<Outputs> {
             let size = [number("Size X", 1.0)? as f32, number("Size Y", 1.0)? as f32];
             let mut mesh = grid(vx as usize, vy as usize, size);
             mesh.attributes.push(grid_uv(&mesh, size));
-            Ok(vec![("mesh".into(), mesh_out(Mesh::primitive(mesh))), ("uv_map".into(), super::points::named_attribute(GRID_UV))])
+            Ok(vec![
+                ("mesh".into(), mesh_out(Mesh::primitive(mesh))),
+                ("uv_map".into(), super::points::named_attribute(GRID_UV)),
+            ])
         }
         "GeometryNodeInstanceOnPoints" => instance_on_points(eval, node),
         "GeometryNodeDeleteGeometry" => {
@@ -764,11 +927,17 @@ pub fn run(eval: &Eval, node: &Rc<Node>) -> R<Outputs> {
             let at = domain_points(&mesh.mesh, &domain)?;
             let chosen: Vec<bool> = match node.input("Selection", 0) {
                 None => vec![true; at.len()],
-                Some(v) => field::evaluate_on(eval, v, &at, &mesh.mesh.attributes, &domain)?.component(0).iter().cycle().take(at.len()).map(|x| field::as_bool(*x)).collect(),
+                Some(v) => field::evaluate_on_mesh(eval, v, &mesh.mesh, &domain)?
+                    .component(0)
+                    .iter()
+                    .cycle()
+                    .take(at.len())
+                    .map(|x| field::as_bool(*x))
+                    .collect(),
             };
             let out = match delete(&mesh.mesh, &chosen, &domain, &mode).map_err(failed)? {
                 None => mesh,
-                Some(kept) => Rc::new(Mesh { mesh: kept, matrix: mesh.matrix, materials: mesh.materials.clone(), props: mesh.props.clone() }),
+                Some(kept) => Rc::new(Mesh { mesh: kept, matrix: mesh.matrix, materials: mesh.materials.clone() }),
             };
             Ok(vec![("geometry".into(), In::Value(Const::Geometry(Geometry::Mesh(out))))])
         }
@@ -780,15 +949,28 @@ pub fn run(eval: &Eval, node: &Rc<Node>) -> R<Outputs> {
             let at: Vec<V> = mesh.mesh.positions.iter().map(|p| to_f32(*p)).collect();
             let mask: Option<Vec<bool>> = match node.input("Selection", 0) {
                 None => None,
-                Some(v) => Some(field::evaluate_on(eval, v, &at, &mesh.mesh.attributes, "POINT")?.component(0).iter().cycle().take(at.len()).map(|x| field::as_bool(*x)).collect()),
+                Some(v) => Some(
+                    field::evaluate_on_mesh(eval, v, &mesh.mesh, "POINT")?
+                        .component(0)
+                        .iter()
+                        .cycle()
+                        .take(at.len())
+                        .map(|x| field::as_bool(*x))
+                        .collect(),
+                ),
             };
             if mask.as_ref().is_some_and(|m| !m.iter().any(|k| *k)) {
                 return Ok(vec![("geometry".into(), In::Value(Const::Geometry(Geometry::Mesh(mesh))))]);
             }
             let distance = number("Distance", 0.001)?;
             let mut merged = Object::new(mesh.mesh.clone());
-            merged.modify(|m| crate::indexed::merge::weld(m, f64::from(distance as f32), mask.as_deref(), true)).map_err(failed)?;
-            Ok(vec![("geometry".into(), mesh_out(Mesh { mesh: merged.mesh, matrix: mesh.matrix, materials: mesh.materials.clone(), props: mesh.props.clone() }))])
+            merged
+                .modify(|m| crate::indexed::merge::weld(m, f64::from(distance as f32), mask.as_deref(), true))
+                .map_err(failed)?;
+            Ok(vec![(
+                "geometry".into(),
+                mesh_out(Mesh { mesh: merged.mesh, matrix: mesh.matrix, materials: mesh.materials.clone() }),
+            )])
         }
         "GeometryNodeStoreNamedAttribute" => store(eval, node),
         _ => super::grid::run(eval, node),
@@ -804,7 +986,8 @@ mod tests {
         let mesh = grid(5, 4, [1.3, 0.7]);
         let Values::Float(uv) = grid_uv(&mesh, [1.3, 0.7]).values else { panic!("float uvs") };
         let third = [0.0f32, 0.333_333_313_465_118_4, 0.666_666_686_534_881_6, 1.0];
-        let want: Vec<f32> = [0.0f32, 0.25, 0.5, 0.75, 1.0].iter().flat_map(|&u| third.iter().flat_map(move |&v| [u, v, 0.0])).collect();
+        let want: Vec<f32> =
+            [0.0f32, 0.25, 0.5, 0.75, 1.0].iter().flat_map(|&u| third.iter().flat_map(move |&v| [u, v, 0.0])).collect();
         assert_eq!(uv, want);
     }
 }
