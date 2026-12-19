@@ -476,14 +476,18 @@ pub fn bisect_marked(mesh: &IndexedMesh, faces: &[bool], everything: bool, point
         // takes the corner at its vertex of the first face on the cut edge arriving at it
         // (`BM_face_copy_shared`; Blender's first corner takes the edge leaving it, but which
         // corner its scanfill and dissolve put first is not reproduced). A corner whose neighbour
-        // is across a bridge takes either cut edge.
+        // is across a bridge, or whose cut edge lost its faces to the clear, takes its other cut
+        // edge; with no faced cut edge it takes no source.
+        let faced = |e: &usize| !users[*e].is_empty();
         let row = |v: usize, toward: usize| {
             let edges = &around[&v];
-            let e = edges.iter().copied().find(|&e| out.mesh.edges[e].contains(&toward)).unwrap_or(edges[0]);
+            let Some(e) = edges.iter().copied().filter(faced).find(|&e| out.mesh.edges[e].contains(&toward)).or_else(|| edges.iter().copied().find(faced)) else {
+                return Row::new();
+            };
             let c = users[e][0];
             out.corner.row(if out.mesh.corner_verts[c] == v { c } else { next_of(c) })
         };
-        // Its face data (`BM_elem_attrs_copy`) comes from the face across its first cut edge.
+        // Its face data (`BM_elem_attrs_copy`) comes from the face across its first faced cut edge.
         let faces: Vec<(Vec<(usize, f64)>, Vec<(usize, Row)>)> = fills
             .iter()
             .map(|polygon| {
@@ -492,8 +496,9 @@ pub fn bisect_marked(mesh: &IndexedMesh, faces: &[bool], everything: bool, point
                 let flipped = (0..n).map(|j| p(j).cross(p(j + 1))).fold(Vec3::ZERO, |a, b| a + b).dot(normal) < 0.0;
                 let toward = |j: usize| polygon[if flipped { (j + 1) % n } else { (j + n - 1) % n }];
                 let edges = &around[&polygon[0]];
-                let e = edges.iter().copied().find(|&e| out.mesh.edges[e].contains(&polygon[1])).unwrap_or(edges[0]);
-                (out.face.entries(face_of[users[e][0]]).collect(), (0..n).map(|j| (polygon[j], row(polygon[j], toward(j)))).collect())
+                let e = edges.iter().copied().filter(faced).find(|&e| out.mesh.edges[e].contains(&polygon[1])).or_else(|| polygon.iter().flat_map(|v| around[v].iter().copied()).find(faced));
+                let source = e.map_or_else(Vec::new, |e| out.face.entries(face_of[users[e][0]]).collect());
+                (source, (0..n).map(|j| (polygon[j], row(polygon[j], toward(j)))).collect())
             })
             .collect();
         for (source, corners) in faces {

@@ -301,6 +301,26 @@ fn bisect_fill_caps_each_of_two_crossing_shells() {
 }
 
 #[test]
+fn bisect_fill_over_a_cut_edge_whose_faces_were_cleared() {
+    use sculta_core::indexed::cut;
+    use sculta_core::math::Vec3;
+    // Square rings at x = -1, 0, 1. Three sides of the x >= 0 tube are walled, the fourth wall
+    // sits at x <= 0, so clearing x < 0 leaves that side's ring edge on the plane with no face.
+    let square = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    let positions: Vec<[f64; 3]> = [-1.0, 0.0, 1.0].iter().flat_map(|&x| square.iter().map(move |&[y, z]| [x, y, z])).collect();
+    let ring = |r: usize, k: usize| 4 * r + k % 4;
+    let mut faces: Vec<Vec<usize>> = (0..3).map(|k| vec![ring(1, k), ring(2, k), ring(2, k + 1), ring(1, k + 1)]).collect();
+    faces.push(vec![ring(0, 3), ring(1, 3), ring(1, 4), ring(0, 4)]);
+    faces.push((0..4).rev().map(|k| ring(2, k)).collect());
+    let mesh = IndexedMesh::from_pydata(&positions, Vec::new(), &faces).unwrap();
+    let capped = cut::bisect(&mesh, &vec![true; faces.len()], true, Vec3::ZERO, -Vec3::X, true, false, true, 1e-4).unwrap();
+    let (lo, hi) = bounds(&capped.mesh);
+    assert!(lo[0].abs() < 1e-9 && (hi[0] - 1.0).abs() < 1e-9, "{lo:?} {hi:?}");
+    let filled = capped.select[2].as_ref().unwrap();
+    assert_eq!(filled.iter().filter(|&&f| f).count(), 1, "the closed cut loop gets one cap");
+}
+
+#[test]
 fn attributes_follow_every_node_and_edit_mode_drops_unneeded_optional_layers() {
     use sculta_core::indexed::{Attribute, Values};
     use serde_json::json;
