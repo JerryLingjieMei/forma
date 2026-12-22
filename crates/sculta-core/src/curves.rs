@@ -124,7 +124,7 @@ fn pt_in_tri_2d(p: (f64, f64), a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> b
     c1 >= -1e-11 && c2 >= -1e-11 && c3 >= -1e-11
 }
 
-pub(crate) fn segs_properly_intersect(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> bool {
+pub fn segs_properly_intersect(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> bool {
     let d1 = cross2d(a, b, c);
     let d2 = cross2d(a, b, d);
     let d3 = cross2d(c, d, a);
@@ -133,7 +133,7 @@ pub(crate) fn segs_properly_intersect(a: (f64, f64), b: (f64, f64), c: (f64, f64
         && ((d3 > 1e-11 && d4 < -1e-11) || (d3 < -1e-11 && d4 > 1e-11))
 }
 
-fn ear_clip_2d(poly: &[(f64, f64)], indices: &[usize]) -> Vec<[usize; 3]> {
+pub fn ear_clip_2d(poly: &[(f64, f64)], indices: &[usize]) -> Vec<[usize; 3]> {
     let mut rem: Vec<usize> = (0..poly.len()).collect();
     let mut tris = Vec::with_capacity(poly.len().saturating_sub(2));
     let mut guard = poly.len() * poly.len() + 16;
@@ -222,7 +222,7 @@ pub(crate) fn pt_in_poly_2d(p: (f64, f64), poly: &[(f64, f64)]) -> bool {
     inside
 }
 
-pub(crate) type HoleLoop2d = (Vec<(f64, f64)>, Vec<usize>);
+pub type HoleLoop2d = (Vec<(f64, f64)>, Vec<usize>);
 
 /// Whether `p` lies on the open segment `a`-`b` (not at its ends), within a scale-relative tolerance.
 fn pt_on_open_seg_2d(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> bool {
@@ -331,7 +331,7 @@ fn choose_hole_bridge(
 
 /// Triangulate a CCW 2D outer polygon with zero or more CW inner holes, returning
 /// triangle index triples using the caller's mesh vertex indices.
-pub(crate) fn triangulate_polygon_with_holes_2d(
+pub fn triangulate_polygon_with_holes_2d(
     outer_pts: &[(f64, f64)],
     outer_idx: &[usize],
     holes: &[HoleLoop2d],
